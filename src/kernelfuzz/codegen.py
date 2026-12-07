@@ -58,8 +58,17 @@ def resolve_target_import(fn: Callable[..., Any] | None, spec: KernelSpec) -> st
 def _import_line(target_import: str) -> str:
     if ":" in target_import:
         mod, attr = target_import.split(":", 1)
+        if "." in attr:
+            root_attr, rest = attr.split(".", 1)
+            return f"from {mod} import {root_attr}; kernel_fn = {root_attr}.{rest}"
         return f"from {mod} import {attr} as kernel_fn"
     return f"import {target_import} as kernel_fn"
+
+
+def _target_import_lines(fn: Callable[..., Any] | None, spec: KernelSpec) -> list[str]:
+    if spec.target_setup:
+        return spec.target_setup.strip().splitlines()
+    return [_import_line(resolve_target_import(fn, spec))]
 
 
 def _resolve_tolerances(
@@ -314,8 +323,10 @@ def _emit_tuple_check_lines(
         ]
     return [
         "def _check(a_raw, e_raw):",
-        "    a_ts = (a_raw,) if isinstance(a_raw, torch.Tensor) else tuple(a_raw)",
-        "    e_ts = (e_raw,) if isinstance(e_raw, torch.Tensor) else tuple(e_raw)",
+        "    a_ts = (a_raw,) if isinstance(a_raw, torch.Tensor) "
+        "else tuple(t for t in a_raw if t is not None)",
+        "    e_ts = (e_raw,) if isinstance(e_raw, torch.Tensor) "
+        "else tuple(t for t in e_raw if t is not None)",
         f"    assert len(a_ts) == len(e_ts), '{label}: output count mismatch'",
         "    for a, e in zip(a_ts, e_ts):",
         f"        assert a.shape == e.shape and a.dtype == e.dtype, '{label}: shape/dtype'",
@@ -338,7 +349,6 @@ def emit_standalone_reproducer(
 ) -> str:
     """Emit a self-contained 20-40 line Python reproducer with zero kernelfuzz imports."""
     case = failure.case
-    target_import = resolve_target_import(fn, spec)
     resolved_kwargs = _resolve_emitted_kwargs(spec, failure)
     kw_str = _format_kwargs(resolved_kwargs)
     kind = failure.kind
@@ -348,7 +358,7 @@ def emit_standalone_reproducer(
         f'"""Standalone reproducer for {spec.name} ({kind.value}, seed={case.seed})."""',
         "import gc",
         "import torch",
-        _import_line(target_import),
+        *_target_import_lines(fn, spec),
         "",
         f"device = torch.device({case.device!r})",
     ]
@@ -412,7 +422,7 @@ def emit_standalone_reproducer(
                 ".to(device=device, dtype=t.dtype)",
                 "in2 = tuple(_nxt(t) for t in in1)",
                 "_cl = lambda o: (o.clone(),) if isinstance(o, torch.Tensor) "
-                "else tuple(t.clone() for t in o)",
+                "else tuple(t.clone() for t in o if t is not None)",
                 "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
                 f"eager1, eager2 = _cl(kernel_fn(*e1_in{kw_str})), _cl(kernel_fn(*e2_in{kw_str}))",
                 "static = tuple(t.clone() for t in in1)",
@@ -480,8 +490,10 @@ def emit_standalone_reproducer(
                 f"actual = kernel_fn({args_s}{kw_str})",
                 f"exp32 = kernel_fn({fp32_args}{kw_str})",
                 "if device.type == 'cuda': torch.cuda.synchronize()",
-                "a_ts = (actual,) if isinstance(actual, torch.Tensor) else tuple(actual)",
-                "e_ts = (exp32,) if isinstance(exp32, torch.Tensor) else tuple(exp32)",
+                "a_ts = (actual,) if isinstance(actual, torch.Tensor) "
+                "else tuple(t for t in actual if t is not None)",
+                "e_ts = (exp32,) if isinstance(exp32, torch.Tensor) "
+                "else tuple(t for t in exp32 if t is not None)",
                 "e_cast = tuple(e.to(a.dtype) if e.is_floating_point() and a.is_floating_point() "
                 "else e for a, e in zip(a_ts, e_ts))",
             ]
@@ -648,10 +660,21 @@ class SubprocessReproResult:
 
     @property
     def failed_as_expected(self) -> bool:
-        """True iff reproducer failed via AssertionError/RuntimeError (not harness bug)."""
+        """True iff reproducer failed via a real kernel/contract violation (not harness bug)."""
         if self.returncode == 0 or self.is_harness_error:
             return False
-        return "AssertionError" in self.stderr or "RuntimeError" in self.stderr
+        if self.returncode < 0:
+            return True
+        expected_markers = (
+            "AssertionError",
+            "RuntimeError",
+            "AcceleratorError",
+            "CUDA error",
+            "cudaError",
+            "CUDNN_STATUS",
+            "OutOfResources",
+        )
+        return any(m in self.stderr for m in expected_markers)
 
 
 def run_reproducer_subprocess(
@@ -660,12 +683,15 @@ def run_reproducer_subprocess(
     timeout: float = 30.0,
     cwd: Path | None = None,
     pythonpath_entries: tuple[Path, ...] = (),
+    extra_env: dict[str, str] | None = None,
 ) -> SubprocessReproResult:
     """Write ``source`` to a temp file and execute it in a fresh Python subprocess."""
     assert_zero_kernelfuzz_imports(source)
     line_count = len(source.splitlines())
 
     env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     paths = [str(p) for p in pythonpath_entries]
     if cwd is not None:
         paths.append(str(cwd))

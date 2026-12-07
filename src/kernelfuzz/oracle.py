@@ -38,14 +38,23 @@ class ComparisonResult:
 
 
 def flatten_outputs(output: Any) -> tuple[torch.Tensor, ...]:
-    """Normalize a single tensor or nested tuple/list of tensors to a flat tuple."""
+    """Normalize a single tensor or nested tuple/list of tensors to a flat tuple.
+
+    Optional ``None`` slots inside a returned tuple/list (common in Flash Linear
+    Attention kernels returning ``(output, final_state=None)``) are skipped so
+    the callable can be fuzzed directly without a lambda wrapper.
+    """
     if isinstance(output, torch.Tensor):
         return (output,)
     if isinstance(output, (tuple, list)):
         flat: list[torch.Tensor] = []
         for item in output:
+            if item is None:
+                continue
             flat.extend(flatten_outputs(item))
-        return tuple(flat)
+        if flat:
+            return tuple(flat)
+        raise TypeError("Unsupported kernel output: empty or all-None sequence")
     raise TypeError(f"Unsupported kernel output type: {type(output).__name__}")
 
 

@@ -27,6 +27,25 @@ from kernelfuzz.spec import (
 )
 from kernelfuzz.sync_trap import HiddenSyncError, SyncTrap, suspend_sync_trap
 
+_STICKY_CUDA_MARKERS: tuple[str, ...] = (
+    "cuda error:",
+    "cuda_error_",
+    "misaligned address",
+    "illegal memory access",
+    "device-side assert",
+    "an illegal instruction",
+    "unspecified launch failure",
+    "acceleratorerror",
+)
+
+
+def is_sticky_cuda_fault(text: str, returncode: int = 0) -> bool:
+    """Return True if ``text`` or ``returncode`` indicates a sticky/fatal CUDA context fault."""
+    if returncode < 0:
+        return True
+    low = text.lower()
+    return any(marker in low for marker in _STICKY_CUDA_MARKERS)
+
 
 def _resolve_call_kwargs(
     spec: KernelSpec,
@@ -571,7 +590,10 @@ def fuzz_kernel(
     shrunk_elements = initial_elements
     shrink_steps = 0
 
-    if cfg.shrink:
+    sticky_fault = primary.kind == FailureKind.RUNTIME_EXCEPTION and is_sticky_cuda_fault(
+        primary.message
+    )
+    if cfg.shrink and not sticky_fault:
         s_res = shrink_failure(
             lambda c: evaluate_case(fn, spec, c),
             spec,

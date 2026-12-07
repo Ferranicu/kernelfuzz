@@ -37,6 +37,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--skip-pytest",
+        action="store_true",
+        help="Skip running pytest -m gpu before auditing OSS kernels.",
+    )
+    parser.add_argument(
         "--allow-cpu",
         action="store_true",
         help="Allow running the OSS audit on CPU if CUDA is unavailable (skips GPU pytest).",
@@ -59,7 +64,9 @@ def main(argv: list[str] | None = None) -> int:
 
     gpu_exit = 0
     gpu_summary: str | None = None
-    if has_cuda:
+    if args.skip_pytest:
+        gpu_summary = "Skipped (`--skip-pytest`)."
+    elif has_cuda:
         print("\n=== Running GPU mutant & CUDA-Graph test suite (pytest -m gpu) ===", flush=True)
         gpu_exit, gpu_summary = run_gpu_pytest_check(ROOT)
         print(gpu_summary, flush=True)

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import torch
 
 from kernelfuzz import FuzzConfig, assert_kernel_contracts
 from kernelfuzz.cli import main as cli_main
@@ -110,3 +111,189 @@ def test_assert_kernel_contracts_saves_repro_on_failure(tmp_path: Path) -> None:
             repro_dir=tmp_path,
         )
     assert (tmp_path / "repro_mutant_hidden_host_sync.py").exists()
+
+
+def _tuple_with_none_bad(x: torch.Tensor) -> tuple[torch.Tensor, None]:
+    if not x.is_contiguous() and x.numel() > 0:
+        return (x * 2.0 + 5.0, None)
+    return (x * 2.0, None)
+
+
+def test_codegen_dotted_import_target_setup_and_tuple_with_none_repro() -> None:
+    import torch
+
+    from kernelfuzz import (
+        ContractKind,
+        DimSpec,
+        FuzzConfig,
+        KernelSpec,
+        TensorSpec,
+        assert_zero_kernelfuzz_imports,
+        fuzz_kernel,
+        run_reproducer_subprocess,
+    )
+    from kernelfuzz.codegen import SubprocessReproResult, _import_line
+
+    assert _import_line("fla.ops.gla:chunk_gla") == "from fla.ops.gla import chunk_gla as kernel_fn"
+    assert (
+        _import_line("liger_kernel.ops:LigerSiLUMulFunction.apply")
+        == "from liger_kernel.ops import LigerSiLUMulFunction; "
+        "kernel_fn = LigerSiLUMulFunction.apply"
+    )
+
+    acc_err = SubprocessReproResult(
+        returncode=1,
+        stdout="",
+        stderr="torch.AcceleratorError: CUDA error: misaligned address",
+        line_count=25,
+    )
+    assert acc_err.failed_as_expected
+
+    spec = KernelSpec(
+        name="tuple_with_none_bad",
+        inputs=(TensorSpec("x", ("M", "N"), dtypes=(torch.float32,)),),
+        dim_specs={"M": DimSpec("M", 2, 17), "N": DimSpec("N", 2, 17)},
+        target_import="tests.test_cli_and_plugin:_tuple_with_none_bad",
+    )
+    rep = fuzz_kernel(
+        _tuple_with_none_bad,
+        spec,
+        config=FuzzConfig(trials=10, seed=0, contracts=(ContractKind.STRIDE_VIEW,)),
+    )
+    assert not rep.passed
+    assert rep.reproducer_code is not None
+    assert "from tests.test_cli_and_plugin import _tuple_with_none_bad as kernel_fn" in (
+        rep.reproducer_code
+    )
+    assert "your_module" not in rep.reproducer_code
+    assert_zero_kernelfuzz_imports(rep.reproducer_code)
+    sub = run_reproducer_subprocess(rep.reproducer_code, cwd=REPO_ROOT)
+    assert sub.failed_as_expected, f"stderr:\n{sub.stderr}\ncode:\n{rep.reproducer_code}"
+
+
+def test_audit_subprocess_isolation_sticky_cuda_retry_and_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    import torch.nn.functional as F
+
+    from kernelfuzz import DimSpec, KernelSpec, TensorSpec
+    from kernelfuzz.audit import AuditTarget, run_oss_audit
+
+    fake_targets = [
+        AuditTarget(
+            suite="torch",
+            name="fake.sticky_fault_op",
+            fn=F.silu,
+            spec=KernelSpec(
+                name="fake.sticky_fault_op",
+                inputs=(TensorSpec("x", ("M", "N")),),
+                dim_specs={"M": DimSpec("M", 1, 5), "N": DimSpec("N", 1, 5)},
+                target_import="torch.nn.functional:silu",
+            ),
+        ),
+        AuditTarget(
+            suite="torch",
+            name="fake.healthy_after_fault",
+            fn=F.silu,
+            spec=KernelSpec(
+                name="fake.healthy_after_fault",
+                inputs=(TensorSpec("x", ("M", "N")),),
+                dim_specs={"M": DimSpec("M", 1, 5), "N": DimSpec("N", 1, 5)},
+                target_import="torch.nn.functional:silu",
+            ),
+        ),
+    ]
+    monkeypatch.setattr(
+        "kernelfuzz.audit.discover_audit_targets",
+        lambda suites, device: (fake_targets, []),
+    )
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake_invoke(
+        *,
+        suite: str,
+        target_name: str,
+        device: str,
+        trials: int,
+        seed: int,
+        result_json: Path,
+        repro_dir: Path | None,
+        timeout: float,
+        blocking_cuda: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (suite, device, trials, seed, repro_dir, timeout)
+        calls.append((target_name, blocking_cuda))
+        if target_name == "fake.sticky_fault_op":
+            payload = {
+                "status": "FAIL",
+                "trials_run": 3,
+                "reason": "CUDA error: misaligned address (716)",
+                "sticky_cuda_fault": True,
+                "repro_path": None,
+            }
+            result_json.write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr="CUDA error: misaligned address"
+            )
+        payload = {
+            "status": "PASS",
+            "trials_run": 5,
+            "reason": "All contracts passed",
+            "sticky_cuda_fault": False,
+        }
+        result_json.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("kernelfuzz.audit._invoke_worker_subprocess", fake_invoke)
+
+    summary = run_oss_audit(
+        suites=("torch",),
+        device="cpu",
+        trials=5,
+        seed=0,
+        out_dir=tmp_path,
+        isolate_subprocesses=True,
+    )
+    out = capsys.readouterr().out
+    assert "[1/2] auditing fake.sticky_fault_op..." in out
+    assert "[2/2] auditing fake.healthy_after_fault..." in out
+    assert calls == [
+        ("fake.sticky_fault_op", False),
+        ("fake.sticky_fault_op", True),
+        ("fake.healthy_after_fault", False),
+    ]
+    assert summary.failed_count == 1
+    assert summary.passed_count == 1
+    assert summary.entries[0].sticky_cuda_fault is True
+    assert "CUDA_LAUNCH_BLOCKING=1" in summary.entries[0].reason
+    assert summary.entries[1].status == "PASS"
+
+
+def test_colab_l4_runner_skip_pytest_flag(tmp_path: Path) -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "colab_l4_audit.py"),
+            "--allow-cpu",
+            "--skip-pytest",
+            "--targets",
+            "torch",
+            "--trials",
+            "4",
+            "--out-dir",
+            str(tmp_path),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    report_text = (tmp_path / "audit_report.md").read_text(encoding="utf-8")
+    assert "Skipped (`--skip-pytest`)." in report_text
+    assert "[1/" in proc.stdout

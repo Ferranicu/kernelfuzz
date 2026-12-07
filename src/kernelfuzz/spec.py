@@ -157,6 +157,7 @@ class KernelSpec:
     check_graph: bool = True
     check_sync: bool = True
     target_import: str | None = None
+    target_setup: str | None = None
     rtol: float | None = None
     atol: float | None = None
     max_extreme_magnitude: float | None = None

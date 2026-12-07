@@ -7,12 +7,16 @@ standalone zero-import reproducers and verifying them in fresh subprocesses.
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import importlib.metadata
+import json
+import os
 import platform
 import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from kernelfuzz.codegen import assert_zero_kernelfuzz_imports, run_reproducer_subprocess
-from kernelfuzz.runner import fuzz_kernel
+from kernelfuzz.runner import fuzz_kernel, is_sticky_cuda_fault
 from kernelfuzz.spec import DimSpec, FuzzConfig, FuzzReport, KernelSpec, TensorSpec
 
 
@@ -46,6 +50,8 @@ class AuditEntry:
     repro_path: Path | None = None
     repro_verified: bool | None = None
     reason: str = ""
+    trials_run: int | None = None
+    sticky_cuda_fault: bool = False
 
 
 @dataclass(frozen=True)
@@ -247,6 +253,12 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
+                    target_import="liger_kernel.ops:LigerRMSNormFunction.apply",
+                    target_setup=(
+                        "from liger_kernel.ops import LigerRMSNormFunction\n"
+                        "kernel_fn = lambda x, w: LigerRMSNormFunction.apply("
+                        'x, w, 1e-6, 0.0, "llama", False)'
+                    ),
                     max_extreme_magnitude=100.0,
                 ),
             )
@@ -258,7 +270,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
             AuditTarget(
                 suite="liger",
                 name="liger_kernel.LigerSiLUMulFunction",
-                fn=lambda a, b: swiglu_fn.apply(a, b),
+                fn=swiglu_fn.apply,
                 spec=KernelSpec(
                     name="liger_kernel.LigerSiLUMulFunction",
                     inputs=(
@@ -270,6 +282,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
+                    target_import="liger_kernel.ops:LigerSiLUMulFunction.apply",
                     max_extreme_magnitude=20.0,
                 ),
             )
@@ -297,7 +310,7 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
             AuditTarget(
                 suite="fla",
                 name="fla.ops.gla.chunk_gla",
-                fn=lambda q, k, v, g: chunk_gla(q, k, v, g)[0],
+                fn=chunk_gla,
                 spec=KernelSpec(
                     name="fla.ops.gla.chunk_gla",
                     inputs=(
@@ -317,6 +330,7 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
                         "H": DimSpec("H", 1, 4),
                         "D": DimSpec("D", 16, 64, multiple_of=16),
                     },
+                    target_import="fla.ops.gla:chunk_gla",
                     max_extreme_magnitude=10.0,
                 ),
             )
@@ -353,7 +367,12 @@ def render_markdown_report(summary: AuditSummary) -> str:
         ]
     )
     for e in summary.entries:
-        trials = str(e.report.trials_run) if e.report is not None else "-"
+        if e.report is not None:
+            trials = str(e.report.trials_run)
+        elif e.trials_run is not None:
+            trials = str(e.trials_run)
+        else:
+            trials = "-"
         repro_col = f"`{e.repro_path.name}`" if e.repro_path is not None else "-"
         if e.repro_verified is True:
             repro_col += " (verified)"
@@ -386,20 +405,13 @@ def render_markdown_report(summary: AuditSummary) -> str:
     return "\n".join(lines)
 
 
-def run_oss_audit(
-    *,
-    suites: tuple[str, ...] = ("torch", "liger", "fla"),
-    device: str = "cpu",
-    trials: int = 25,
-    seed: int = 0,
-    out_dir: Path | None = None,
-    gpu_pytest_summary: str | None = None,
-) -> AuditSummary:
-    """Run fuzz audits across selected installed OSS kernel suites and save report/reproducers."""
-    env = collect_environment_info()
+def discover_audit_targets(
+    suites: Sequence[str],
+    device: str,
+) -> tuple[list[AuditTarget], list[tuple[str, str]]]:
+    """Discover all available OSS targets across ``suites`` without launching CUDA kernels."""
     targets: list[AuditTarget] = []
     skipped: list[tuple[str, str]] = []
-
     for suite in suites:
         if suite == "torch":
             targets.extend(_torch_functional_targets(device))
@@ -415,46 +427,257 @@ def run_oss_audit(
                 skipped.append((suite, skip_reason))
         else:
             skipped.append((suite, f"Unknown suite {suite!r}"))
+    return targets, skipped
+
+
+def _safe_repro_filename(name: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in name)
+    return f"repro_{safe}.py"
+
+
+def _audit_target_in_process(
+    target: AuditTarget,
+    *,
+    device: str,
+    trials: int,
+    seed: int,
+    out_dir: Path | None,
+) -> AuditEntry:
+    cfg = FuzzConfig(trials=trials, seed=seed, device=device)
+    report = fuzz_kernel(target.fn, target.spec, config=cfg)
+    if report.passed:
+        return AuditEntry(
+            suite=target.suite,
+            name=target.name,
+            status="PASS",
+            report=report,
+            reason="All contracts passed",
+            trials_run=report.trials_run,
+        )
+
+    primary = report.shrunk_failure or report.failures[0]
+    sticky = is_sticky_cuda_fault(primary.message)
+    repro_path: Path | None = None
+    repro_verified: bool | None = None
+    if out_dir is not None and report.reproducer_code is not None:
+        repro_path = out_dir / _safe_repro_filename(target.name)
+        assert_zero_kernelfuzz_imports(report.reproducer_code)
+        repro_path.write_text(report.reproducer_code, encoding="utf-8")
+        sub = run_reproducer_subprocess(
+            report.reproducer_code,
+            cwd=Path.cwd(),
+            extra_env={"CUDA_LAUNCH_BLOCKING": "1"} if sticky else None,
+        )
+        repro_verified = sub.failed_as_expected
+
+    detail = (
+        f"`{primary.kind.value}` ({report.initial_elements} -> "
+        f"{report.shrunk_elements} elems): {primary.message[:120]}"
+    )
+    return AuditEntry(
+        suite=target.suite,
+        name=target.name,
+        status="FAIL",
+        report=report,
+        repro_path=repro_path,
+        repro_verified=repro_verified,
+        reason=detail,
+        trials_run=report.trials_run,
+        sticky_cuda_fault=sticky,
+    )
+
+
+def _invoke_worker_subprocess(
+    *,
+    suite: str,
+    target_name: str,
+    device: str,
+    trials: int,
+    seed: int,
+    result_json: Path,
+    repro_dir: Path | None,
+    timeout: float,
+    blocking_cuda: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    """Run one audit target inside a clean child Python subprocess."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "kernelfuzz.audit",
+        "--suite",
+        suite,
+        "--target",
+        target_name,
+        "--device",
+        device,
+        "--trials",
+        str(trials),
+        "--seed",
+        str(seed),
+        "--result-json",
+        str(result_json),
+    ]
+    if repro_dir is not None:
+        cmd.extend(["--repro-dir", str(repro_dir)])
+
+    env = os.environ.copy()
+    src_dir = str(Path(__file__).resolve().parent.parent)
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+    if blocking_cuda:
+        env["CUDA_LAUNCH_BLOCKING"] = "1"
+
+    return subprocess.run(
+        cmd,
+        cwd=Path.cwd(),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _audit_target_isolated(
+    target: AuditTarget,
+    *,
+    device: str,
+    trials: int,
+    seed: int,
+    out_dir: Path | None,
+    timeout: float,
+) -> AuditEntry:
+    """Audit a single target in an isolated child process with sticky-CUDA retry."""
+
+    def _run_once(blocking_cuda: bool) -> tuple[dict[str, Any] | None, int, str]:
+        with tempfile.TemporaryDirectory(prefix="kernelfuzz_audit_") as tmpdir:
+            res_json = Path(tmpdir) / "result.json"
+            try:
+                proc = _invoke_worker_subprocess(
+                    suite=target.suite,
+                    target_name=target.name,
+                    device=device,
+                    trials=trials,
+                    seed=seed,
+                    result_json=res_json,
+                    repro_dir=out_dir,
+                    timeout=timeout,
+                    blocking_cuda=blocking_cuda,
+                )
+            except subprocess.TimeoutExpired:
+                return None, -1, f"Timed out after {timeout:.0f}s"
+
+            payload: dict[str, Any] | None = None
+            if res_json.exists():
+                try:
+                    loaded = json.loads(res_json.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                except json.JSONDecodeError:
+                    payload = None
+            combined = (proc.stderr or "") + ("\n" + proc.stdout if proc.stdout else "")
+            return payload, proc.returncode, combined.strip()
+
+    payload, rc, output = _run_once(blocking_cuda=False)
+    sticky = bool(payload.get("sticky_cuda_fault")) if payload is not None else False
+    if not sticky:
+        sticky = is_sticky_cuda_fault(output, rc)
+
+    retried_blocking = False
+    if sticky:
+        print(
+            f"  -> sticky CUDA fault on {target.name}; retrying with CUDA_LAUNCH_BLOCKING=1...",
+            flush=True,
+        )
+        retried_blocking = True
+        payload2, rc2, output2 = _run_once(blocking_cuda=True)
+        if payload2 is not None or output2:
+            payload, rc, output = payload2, rc2, output2
+
+    if payload is None:
+        tail = " | ".join(output.splitlines()[-3:]) if output else f"exit code {rc}"
+        prefix = "CUDA_LAUNCH_BLOCKING=1 crash" if retried_blocking else "Subprocess crash"
+        return AuditEntry(
+            suite=target.suite,
+            name=target.name,
+            status="FAIL",
+            reason=f"{prefix} (exit={rc}): {tail[:160]}",
+            sticky_cuda_fault=sticky,
+        )
+
+    status = str(payload.get("status", "FAIL"))
+    trials_run_val = payload.get("trials_run")
+    trials_run = int(trials_run_val) if isinstance(trials_run_val, int) else None
+    reason = str(payload.get("reason", ""))
+    if retried_blocking and status == "FAIL" and "CUDA_LAUNCH_BLOCKING=1" not in reason:
+        reason = f"[CUDA_LAUNCH_BLOCKING=1] {reason}"
+
+    repro_path_str = payload.get("repro_path")
+    repro_path = Path(repro_path_str) if isinstance(repro_path_str, str) else None
+    repro_verified: bool | None = None
+    if repro_path is not None and repro_path.exists():
+        repro_source = repro_path.read_text(encoding="utf-8")
+        assert_zero_kernelfuzz_imports(repro_source)
+        sub = run_reproducer_subprocess(
+            repro_source,
+            cwd=Path.cwd(),
+            extra_env={"CUDA_LAUNCH_BLOCKING": "1"} if sticky else None,
+        )
+        repro_verified = sub.failed_as_expected
+
+    return AuditEntry(
+        suite=target.suite,
+        name=target.name,
+        status=status,
+        repro_path=repro_path,
+        repro_verified=repro_verified,
+        reason=reason,
+        trials_run=trials_run,
+        sticky_cuda_fault=sticky,
+    )
+
+
+def run_oss_audit(
+    *,
+    suites: tuple[str, ...] = ("torch", "liger", "fla"),
+    device: str = "cpu",
+    trials: int = 25,
+    seed: int = 0,
+    out_dir: Path | None = None,
+    gpu_pytest_summary: str | None = None,
+    isolate_subprocesses: bool = True,
+    target_timeout: float = 300.0,
+) -> AuditSummary:
+    """Run fuzz audits across selected installed OSS kernel suites and save report/reproducers."""
+    env = collect_environment_info()
+    targets, skipped = discover_audit_targets(suites, device)
 
     if out_dir is not None:
         out_dir.mkdir(parents=True, exist_ok=True)
 
     entries: list[AuditEntry] = []
-    for idx, target in enumerate(targets):
-        cfg = FuzzConfig(trials=trials, seed=seed + idx * 1000, device=device)
-        report = fuzz_kernel(target.fn, target.spec, config=cfg)
-        if report.passed:
-            entries.append(
-                AuditEntry(
-                    suite=target.suite,
-                    name=target.name,
-                    status="PASS",
-                    report=report,
-                    reason="All contracts passed",
-                )
+    total = len(targets)
+    for idx, target in enumerate(targets, start=1):
+        print(f"[{idx}/{total}] auditing {target.name}...", flush=True)
+        target_seed = seed + (idx - 1) * 1000
+        if isolate_subprocesses:
+            entry = _audit_target_isolated(
+                target,
+                device=device,
+                trials=trials,
+                seed=target_seed,
+                out_dir=out_dir,
+                timeout=target_timeout,
             )
-            continue
-
-        repro_path: Path | None = None
-        repro_verified: bool | None = None
-        if out_dir is not None and report.reproducer_code is not None:
-            safe = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in target.name)
-            repro_path = out_dir / f"repro_{safe}.py"
-            assert_zero_kernelfuzz_imports(report.reproducer_code)
-            repro_path.write_text(report.reproducer_code, encoding="utf-8")
-            sub = run_reproducer_subprocess(report.reproducer_code, cwd=Path.cwd())
-            repro_verified = sub.failed_as_expected
-
-        entries.append(
-            AuditEntry(
-                suite=target.suite,
-                name=target.name,
-                status="FAIL",
-                report=report,
-                repro_path=repro_path,
-                repro_verified=repro_verified,
+        else:
+            entry = _audit_target_in_process(
+                target,
+                device=device,
+                trials=trials,
+                seed=target_seed,
+                out_dir=out_dir,
             )
-        )
+        entries.append(entry)
 
     report_path = (out_dir / "audit_report.md") if out_dir is not None else None
     summary = AuditSummary(
@@ -467,6 +690,72 @@ def run_oss_audit(
     if report_path is not None:
         report_path.write_text(render_markdown_report(summary), encoding="utf-8")
     return summary
+
+
+def _worker_main(argv: Sequence[str] | None = None) -> int:
+    """Internal subprocess worker auditing a single discovered OSS target."""
+    parser = argparse.ArgumentParser(description="kernelfuzz isolated single-target audit worker")
+    parser.add_argument("--suite", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--trials", type=int, required=True)
+    parser.add_argument("--seed", type=int, required=True)
+    parser.add_argument("--result-json", required=True)
+    parser.add_argument("--repro-dir", default=None)
+    args = parser.parse_args(argv)
+
+    targets, _ = discover_audit_targets((args.suite,), args.device)
+    matched = next((t for t in targets if t.name == args.target), None)
+    result_path = Path(args.result_json)
+    if matched is None:
+        payload: dict[str, Any] = {
+            "status": "SKIP",
+            "trials_run": 0,
+            "reason": f"Target {args.target!r} not discovered in suite {args.suite!r}",
+            "sticky_cuda_fault": False,
+        }
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+        return 2
+
+    cfg = FuzzConfig(trials=args.trials, seed=args.seed, device=args.device)
+    report = fuzz_kernel(matched.fn, matched.spec, config=cfg)
+
+    if report.passed:
+        payload = {
+            "status": "PASS",
+            "trials_run": report.trials_run,
+            "reason": "All contracts passed",
+            "sticky_cuda_fault": False,
+        }
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+        return 0
+
+    primary = report.shrunk_failure or report.failures[0]
+    sticky = is_sticky_cuda_fault(primary.message)
+    repro_path_str: str | None = None
+    if args.repro_dir is not None and report.reproducer_code is not None:
+        repro_dir = Path(args.repro_dir)
+        repro_dir.mkdir(parents=True, exist_ok=True)
+        repro_path = repro_dir / _safe_repro_filename(matched.name)
+        assert_zero_kernelfuzz_imports(report.reproducer_code)
+        repro_path.write_text(report.reproducer_code, encoding="utf-8")
+        repro_path_str = str(repro_path)
+
+    detail = (
+        f"`{primary.kind.value}` ({report.initial_elements} -> "
+        f"{report.shrunk_elements} elems): {primary.message[:120]}"
+    )
+    payload = {
+        "status": "FAIL",
+        "trials_run": report.trials_run,
+        "reason": detail,
+        "failure_kind": primary.kind.value,
+        "contract": primary.contract.value,
+        "repro_path": repro_path_str,
+        "sticky_cuda_fault": sticky,
+    }
+    result_path.write_text(json.dumps(payload), encoding="utf-8")
+    return 1
 
 
 def run_gpu_pytest_check(repo_root: Path) -> tuple[int, str]:
@@ -482,3 +771,7 @@ def run_gpu_pytest_check(repo_root: Path) -> tuple[int, str]:
     status = "PASSED" if proc.returncode == 0 else f"FAILED (exit={proc.returncode})"
     summary = f"**Status**: {status}\n\n```text\n{tail}\n```"
     return proc.returncode, summary
+
+
+if __name__ == "__main__":
+    raise SystemExit(_worker_main())
