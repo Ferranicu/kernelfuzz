@@ -12,7 +12,7 @@ import torch
 from kernelfuzz.codegen import emit_standalone_reproducer
 from kernelfuzz.generator import generate_fuzz_case, materialize_case
 from kernelfuzz.graph import run_graph_contract
-from kernelfuzz.oracle import compare_outputs, flatten_outputs
+from kernelfuzz.oracle import compare_outputs, flatten_outputs, precision_tolerances
 from kernelfuzz.shrinker import shrink_failure
 from kernelfuzz.spec import (
     ContractKind,
@@ -108,15 +108,23 @@ def _evaluate_precision(
         for a, e in zip(actual_ts, expected_fp32_ts, strict=True)
     )
 
-    # Wider tolerances for fp16/bf16 vs fp32 upcast, while keeping strict NaN/Inf masks.
-    has_bf16 = any(a.dtype == torch.bfloat16 for a in actual_ts)
-    rtol = spec.rtol if spec.rtol is not None else (6e-2 if has_bf16 else 3e-2)
-    atol = spec.atol if spec.atol is not None else (6e-2 if has_bf16 else 3e-2)
+    # Dynamic-range-calibrated tolerances for fp16/bf16 vs fp32 upcast, keeping strict
+    # NaN/Inf parity while avoiding false positives from normal cancellation on reductions.
+    is_extreme = any(
+        tc.distribution in (ValueDist.EXTREME_LARGE, ValueDist.DYNAMIC_RANGE) for tc in case.tensors
+    )
+    rtol, atol, scale_tol = precision_tolerances(
+        [a.dtype for a in actual_ts],
+        rtol=spec.rtol,
+        atol=spec.atol,
+        is_extreme=is_extreme,
+    )
     cmp = compare_outputs(
         actual_ts,
         expected_ts,
         rtol=rtol,
         atol=atol,
+        scale_tol=scale_tol,
         mismatch_kind=FailureKind.PRECISION_DIVERGENCE,
     )
     if not cmp.passed:

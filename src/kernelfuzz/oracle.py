@@ -8,6 +8,7 @@ Never uses blanket ``equal_nan=True`` or over-loose tolerances. Instead:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,12 +55,48 @@ def _default_tol(dtype: torch.dtype) -> tuple[float, float]:
     return DEFAULT_TOLERANCES.get(dtype, (1e-4, 1e-5))
 
 
+def precision_tolerances(
+    dtypes: Sequence[torch.dtype],
+    *,
+    rtol: float | None = None,
+    atol: float | None = None,
+    is_extreme: bool = False,
+) -> tuple[float, float, float]:
+    """Return calibrated ``(rtol, atol, scale_tol)`` for low-precision vs fp32 checks.
+
+    ``scale_tol`` scales ``atol`` by the output's finite dynamic range
+    (``effective_atol = max(atol, scale_tol * max_abs_ref)``) so normal BF16/FP16
+    cancellation near zero on large-magnitude reductions does not trigger false
+    positives, while strict NaN/Inf mask checks and catastrophic divergence (e.g.
+    fp16 overflow collapsing outputs to 0) are always caught.
+
+    Extreme magnitude sweeps (``EXTREME_LARGE`` / ``DYNAMIC_RANGE``) focus on
+    finiteness parity and catastrophic collapse rather than tight elementwise fp32
+    equality.
+    """
+    has_bf16 = any(dt == torch.bfloat16 for dt in dtypes)
+    if is_extreme:
+        def_rtol = 0.25
+        def_atol = 0.25
+        scale_tol = 0.20
+    else:
+        def_rtol = 6e-2 if has_bf16 else 3e-2
+        def_atol = 6e-2 if has_bf16 else 3e-2
+        scale_tol = 5e-2 if has_bf16 else 2e-2
+    return (
+        def_rtol if rtol is None else rtol,
+        def_atol if atol is None else atol,
+        scale_tol,
+    )
+
+
 def compare_tensors(
     actual: torch.Tensor,
     expected: torch.Tensor,
     *,
     rtol: float | None = None,
     atol: float | None = None,
+    scale_tol: float = 0.0,
     mismatch_kind: FailureKind = FailureKind.OUTPUT_MISMATCH,
     label: str = "output",
 ) -> ComparisonResult:
@@ -140,6 +177,9 @@ def compare_tensors(
     default_rtol, default_atol = _default_tol(a.dtype)
     eff_rtol = default_rtol if rtol is None else rtol
     eff_atol = default_atol if atol is None else atol
+    if scale_tol > 0.0:
+        max_abs_ref = float(e_f.abs().max().item())
+        eff_atol = max(eff_atol, scale_tol * max_abs_ref)
 
     abs_err = (a_f - e_f).abs()
     denom = e_f.abs().clamp(min=1e-12)
@@ -153,13 +193,14 @@ def compare_tensors(
         return ComparisonResult(passed=True, max_abs_err=max_abs, max_rel_err=max_rel)
 
     bad_count = int((~within_tol).sum().item())
+    scale_info = f", scale_tol={scale_tol}" if scale_tol > 0.0 else ""
     return ComparisonResult(
         passed=False,
         failure_kind=mismatch_kind,
         message=(
             f"{label}: {bad_count}/{int(finite_mask.sum().item())} elements exceed tolerance "
             f"(dtype={a.dtype}, max_abs_err={max_abs:.6g}, max_rel_err={max_rel:.6g}, "
-            f"rtol={eff_rtol}, atol={eff_atol})"
+            f"rtol={eff_rtol}, atol={eff_atol:.6g}{scale_info})"
         ),
         max_abs_err=max_abs,
         max_rel_err=max_rel,
@@ -172,6 +213,7 @@ def compare_outputs(
     *,
     rtol: float | None = None,
     atol: float | None = None,
+    scale_tol: float = 0.0,
     mismatch_kind: FailureKind = FailureKind.OUTPUT_MISMATCH,
 ) -> ComparisonResult:
     """Compare single-tensor or multi-tensor kernel outputs."""
@@ -200,6 +242,7 @@ def compare_outputs(
             e,
             rtol=rtol,
             atol=atol,
+            scale_tol=scale_tol,
             mismatch_kind=mismatch_kind,
             label=f"output[{idx}]",
         )

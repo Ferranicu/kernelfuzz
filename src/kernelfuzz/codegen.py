@@ -19,7 +19,7 @@ from typing import Any
 import torch
 
 from kernelfuzz.canary import _compute_layout_geometry
-from kernelfuzz.oracle import DEFAULT_TOLERANCES
+from kernelfuzz.oracle import DEFAULT_TOLERANCES, precision_tolerances
 from kernelfuzz.spec import (
     FailureKind,
     FailureRecord,
@@ -67,13 +67,19 @@ def _resolve_tolerances(
     case_tensors: tuple[TensorCase, ...],
     *,
     precision_mode: bool = False,
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
     dtypes = [dtype_from_name(tc.dtype) for tc in case_tensors]
     if precision_mode:
-        has_bf16 = any(dt == torch.bfloat16 for dt in dtypes)
-        rtol = spec.rtol if spec.rtol is not None else (6e-2 if has_bf16 else 3e-2)
-        atol = spec.atol if spec.atol is not None else (6e-2 if has_bf16 else 3e-2)
-        return rtol, atol
+        is_extreme = any(
+            tc.distribution in (ValueDist.EXTREME_LARGE, ValueDist.DYNAMIC_RANGE)
+            for tc in case_tensors
+        )
+        return precision_tolerances(
+            dtypes,
+            rtol=spec.rtol,
+            atol=spec.atol,
+            is_extreme=is_extreme,
+        )
 
     # Pick tightest/matching tolerance for the primary floating-point dtype.
     fp_dtypes = [dt for dt in dtypes if dt.is_floating_point]
@@ -84,6 +90,7 @@ def _resolve_tolerances(
     return (
         def_rtol if spec.rtol is None else spec.rtol,
         def_atol if spec.atol is None else spec.atol,
+        0.0,
     )
 
 
@@ -281,8 +288,30 @@ def _tensor_view_block(
     return lines, var
 
 
-def _emit_tuple_check_lines(rtol: float, atol: float, label: str) -> list[str]:
+def _emit_tuple_check_lines(
+    rtol: float,
+    atol: float,
+    label: str,
+    *,
+    scale_tol: float = 0.0,
+) -> list[str]:
     """Emit compact comparison lines supporting single tensor or tuple/list outputs."""
+    if scale_tol > 0.0:
+        atol_expr = (
+            f"max({atol!r}, {scale_tol!r} * float(e[m].float().abs().max().item())) "
+            f"if m.any() else {atol!r}"
+        )
+        allclose_lines = [
+            f"            _at = {atol_expr}",
+            f"            assert torch.allclose("
+            f"a[m].float(), e[m].float(), rtol={rtol!r}, atol=_at), '{label}: Output mismatch'",
+        ]
+    else:
+        allclose_lines = [
+            f"            assert torch.allclose("
+            f"a[m].float(), e[m].float(), rtol={rtol!r}, atol={atol!r}), "
+            f"'{label}: Output mismatch'",
+        ]
     return [
         "def _check(a_raw, e_raw):",
         "    a_ts = (a_raw,) if isinstance(a_raw, torch.Tensor) else tuple(a_raw)",
@@ -295,8 +324,7 @@ def _emit_tuple_check_lines(rtol: float, atol: float, label: str) -> list[str]:
         f"            assert torch.isposinf(a).equal(torch.isposinf(e)), '{label}: +Inf mismatch'",
         f"            assert torch.isneginf(a).equal(torch.isneginf(e)), '{label}: -Inf mismatch'",
         "            m = torch.isfinite(a) & torch.isfinite(e)",
-        f"            assert torch.allclose("
-        f"a[m].float(), e[m].float(), rtol={rtol!r}, atol={atol!r}), '{label}: Output mismatch'",
+        *allclose_lines,
         "        else:",
         f"            assert torch.equal(a.contiguous(), e.contiguous()), '{label}: Exact'",
     ]
@@ -368,7 +396,7 @@ def emit_standalone_reproducer(
             lines.extend(blk)
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
-        rtol, atol = _resolve_tolerances(spec, case.tensors)
+        rtol, atol, _ = _resolve_tolerances(spec, case.tensors)
         lines.extend(
             [
                 f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
@@ -446,7 +474,7 @@ def emit_standalone_reproducer(
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
         fp32_args = ", ".join(f"{v}.float() if {v}.is_floating_point() else {v}" for v in arg_vars)
-        rtol, atol = _resolve_tolerances(spec, case.tensors, precision_mode=True)
+        rtol, atol, scale_tol = _resolve_tolerances(spec, case.tensors, precision_mode=True)
         lines.extend(
             [
                 f"actual = kernel_fn({args_s}{kw_str})",
@@ -458,7 +486,7 @@ def emit_standalone_reproducer(
                 "else e for a, e in zip(a_ts, e_ts))",
             ]
         )
-        lines.extend(_emit_tuple_check_lines(rtol, atol, "vs fp32"))
+        lines.extend(_emit_tuple_check_lines(rtol, atol, "vs fp32", scale_tol=scale_tol))
         lines.append("_check(a_ts, e_cast)")
         return "\n".join(lines) + "\n"
 
@@ -583,7 +611,7 @@ def emit_standalone_reproducer(
         lines.append(f"expected = kernel_fn({refs_s}{kw_str})")
         lines.append(f"actual = kernel_fn({args_s}{kw_str})")
 
-    rtol, atol = _resolve_tolerances(spec, case.tensors)
+    rtol, atol, _ = _resolve_tolerances(spec, case.tensors)
     lines.append("if device.type == 'cuda': torch.cuda.synchronize()")
     lines.extend(_emit_tuple_check_lines(rtol, atol, kind.value))
     lines.append("_check(actual, expected)")
