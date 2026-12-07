@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +75,7 @@ def test_cli_audit_runs_torch_and_writes_markdown_report(tmp_path: Path) -> None
 
 
 def test_colab_l4_runner_dry_run_on_cpu(tmp_path: Path) -> None:
+    cpu_env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     proc = subprocess.run(
         [
             sys.executable,
@@ -85,6 +87,7 @@ def test_colab_l4_runner_dry_run_on_cpu(tmp_path: Path) -> None:
             str(tmp_path),
         ],
         cwd=REPO_ROOT,
+        env=cpu_env,
         capture_output=True,
         text=True,
         check=False,
@@ -276,6 +279,7 @@ def test_audit_subprocess_isolation_sticky_cuda_retry_and_progress(
 
 
 def test_colab_l4_runner_skip_pytest_flag(tmp_path: Path) -> None:
+    cpu_env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     proc = subprocess.run(
         [
             sys.executable,
@@ -290,6 +294,7 @@ def test_colab_l4_runner_skip_pytest_flag(tmp_path: Path) -> None:
             str(tmp_path),
         ],
         cwd=REPO_ROOT,
+        env=cpu_env,
         capture_output=True,
         text=True,
         check=False,
