@@ -1,0 +1,43 @@
+[project]
+name = "kernelfuzz"
+version = "0.1.0"
+description = "Self-differential contract fuzzer, canary-buffer corruption detector, CUDA Graph stale-pointer fuzzer, and minimal-reproducer shrinker for PyTorch/Triton/CUDA kernels."
+readme = "README.md"
+authors = [
+    { name = "Ferranicu", email = "byfesis@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "torch",
+]
+
+[dependency-groups]
+dev = [
+    "mypy",
+    "pytest",
+    "ruff",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = [
+    "gpu: tests requiring a CUDA-capable GPU",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
