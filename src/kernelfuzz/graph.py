@@ -120,21 +120,22 @@ def _churn_and_poison_allocator(
     if session is not None:
         session.poison_ephemerals()
 
-    # 2. Force Python GC and release cached blocks back to the CUDA allocator.
+    # 2. First poison wave BEFORE empty_cache(): immediately claims and overwrites freed
+    # caching-allocator blocks at their existing virtual addresses (safe & reliable on CUDA).
     gc.collect()
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
-        torch.cuda.empty_cache()
 
-    # 3. Allocate & free churn buffers, then allocate live poison buffers filled with
-    # NaN/sentinel bit patterns across multiple block sizes to overwrite recycled pages.
-    churn: list[torch.Tensor] = []
+    pre_poison: list[torch.Tensor] = []
     for n in size_hints:
         t = torch.empty(n, dtype=torch.float32, device=device)
         fill_canary_pattern(t)
-        churn.append(t)
-    del churn
+        pre_poison.append(t)
+    del pre_poison
     gc.collect()
+
+    # 3. Release unused cached blocks via empty_cache(), then allocate live NaN/sentinel
+    # poison buffers across multiple block sizes to overwrite recycled pages.
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -224,7 +225,12 @@ def _check_cuda_graph_gpu(
             s_in.copy_(src)
 
         graph = torch.cuda.CUDAGraph()
-        with SyncTrap(device=device, trap_python_syncs=True), torch.cuda.graph(graph):
+        # CRITICAL: enter torch.cuda.graph(...) BEFORE SyncTrap because
+        # torch.cuda.graph.__enter__() calls torch.cuda.synchronize() before capture starts!
+        with (
+            torch.cuda.graph(graph, stream=stream),
+            SyncTrap(device=device, trap_python_syncs=True),
+        ):
             static_out = fn(*static_inputs, **kwargs)
     except HiddenSyncError as exc:
         return GraphCheckResult(

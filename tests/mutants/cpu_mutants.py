@@ -26,6 +26,8 @@ def mutant_contiguous_row_stride(x: torch.Tensor) -> torch.Tensor:
         return x.clone()
     flat = _flat_storage(x)
     off = int(x.storage_offset())
+    if off + x.numel() > flat.numel():
+        return torch.full_like(x, float("nan"))
     raw = flat[off : off + x.numel()].reshape(x.shape)
     return raw * 2.0 + 1.0
 

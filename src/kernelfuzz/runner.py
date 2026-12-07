@@ -61,6 +61,7 @@ def _evaluate_precision(
     fn: Callable[..., Any],
     spec: KernelSpec,
     case: FuzzCase,
+    adv_tensors: tuple[torch.Tensor, ...],
     ref_tensors: tuple[torch.Tensor, ...],
     kwargs: dict[str, Any],
 ) -> FailureRecord | None:
@@ -71,7 +72,7 @@ def _evaluate_precision(
         return None
 
     try:
-        actual_raw = fn(*(t.clone() for t in ref_tensors), **kwargs)
+        actual_raw = fn(*adv_tensors, **kwargs)
         fp32_inputs = tuple(
             t.detach().to(torch.float32) if t.is_floating_point() else t.clone()
             for t in ref_tensors
@@ -79,6 +80,8 @@ def _evaluate_precision(
         fp32_kwargs = spec.kwargs_factory(fp32_inputs) if spec.kwargs_factory is not None else {}
         merged_fp32_kwargs = {**case.kwargs_dict, **fp32_kwargs}
         expected_fp32_raw = fn(*fp32_inputs, **merged_fp32_kwargs)
+        actual_ts = flatten_outputs(actual_raw)
+        expected_fp32_ts = flatten_outputs(expected_fp32_raw)
     except Exception as exc:
         return FailureRecord(
             kernel_name=spec.name,
@@ -88,10 +91,21 @@ def _evaluate_precision(
             case=case,
         )
 
-    actual_ts = flatten_outputs(actual_raw)
+    if len(actual_ts) != len(expected_fp32_ts):
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=ContractKind.PRECISION_STABILITY,
+            kind=FailureKind.PRECISION_DIVERGENCE,
+            message=(
+                f"Output count mismatch vs fp32-upcast: "
+                f"actual={len(actual_ts)}, expected={len(expected_fp32_ts)}"
+            ),
+            case=case,
+        )
+
     expected_ts = tuple(
         e.to(dtype=a.dtype) if e.is_floating_point() and a.is_floating_point() else e
-        for a, e in zip(actual_ts, flatten_outputs(expected_fp32_raw), strict=True)
+        for a, e in zip(actual_ts, expected_fp32_ts, strict=True)
     )
 
     # Wider tolerances for fp16/bf16 vs fp32 upcast, while keeping strict NaN/Inf masks.
@@ -128,9 +142,11 @@ def evaluate_case(
     kwargs = _resolve_call_kwargs(spec, case, mat.reference_tensors)
 
     if case.contract == ContractKind.SYNC_TRAP:
+        # Preserve adversarial views (e.g. SLICE_OFFSET) so view-dependent syncs are caught!
+        mat.assert_all_view_invariants()
         try:
             with SyncTrap(device=case.device, trap_python_syncs=True):
-                _ = fn(*(t.clone() for t in mat.reference_tensors), **kwargs)
+                _ = fn(*mat.adversarial_tensors, **kwargs)
         except HiddenSyncError as exc:
             return FailureRecord(
                 kernel_name=spec.name,
@@ -148,6 +164,14 @@ def evaluate_case(
                     message=f"CUDA sync debug mode triggered: {exc}",
                     case=case,
                 )
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.SYNC_TRAP,
+                kind=FailureKind.RUNTIME_EXCEPTION,
+                message=f"Kernel raised {type(exc).__name__}: {exc}",
+                case=case,
+            )
+        except Exception as exc:
             return FailureRecord(
                 kernel_name=spec.name,
                 contract=ContractKind.SYNC_TRAP,
@@ -179,7 +203,10 @@ def evaluate_case(
         return None
 
     if case.contract == ContractKind.PRECISION_STABILITY:
-        return _evaluate_precision(fn, spec, case, mat.reference_tensors, kwargs)
+        mat.assert_all_view_invariants()
+        return _evaluate_precision(
+            fn, spec, case, mat.adversarial_tensors, mat.reference_tensors, kwargs
+        )
 
     # STRIDE_VIEW, CANARY_WRITE, INPUT_IMMUTABILITY, ALIASING
     ref_inputs = tuple(t.clone() for t in mat.reference_tensors)
@@ -245,20 +272,34 @@ def evaluate_case(
                 },
             )
 
-    # 2. Check read-only input immutability for non-mutating ops.
-    mutates_any = (
-        spec.inplace or any(t.mutates for t in spec.inputs) or case.out_mode == "alias_input_0"
-    )
-    if not mutates_any:
-        for buf_idx, buf in enumerate(mat.adversarial_buffers):
-            if not buf.check_input_unmodified():
-                return FailureRecord(
-                    kernel_name=spec.name,
-                    contract=ContractKind.INPUT_IMMUTABILITY,
-                    kind=FailureKind.INPUT_MUTATION,
-                    message=f"Read-only input[{buf_idx}] was silently mutated in-place",
-                    case=case,
-                )
+    # 2. Check read-only input immutability PER input buffer (only skip buffers legitimately
+    # mutated by `spec.inplace`, `t_spec.mutates`, or `out_mode == "alias_input_0"`).
+    mutated_buffer_indices: set[int] = set()
+    if spec.inplace:
+        mutated_buffer_indices.update(range(len(mat.adversarial_buffers)))
+    else:
+        buf_cursor = 0
+        input_to_buf: dict[int, int] = {}
+        for inp_idx, (t_spec, tc) in enumerate(zip(spec.inputs, case.tensors, strict=True)):
+            if tc.alias_of is None:
+                input_to_buf[inp_idx] = buf_cursor
+                buf_cursor += 1
+            else:
+                input_to_buf[inp_idx] = input_to_buf.get(tc.alias_of, 0)
+            if t_spec.mutates or (inp_idx == 0 and case.out_mode == "alias_input_0"):
+                mutated_buffer_indices.add(input_to_buf[inp_idx])
+
+    for buf_idx, buf in enumerate(mat.adversarial_buffers):
+        if buf_idx in mutated_buffer_indices:
+            continue
+        if not buf.check_input_unmodified():
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.INPUT_IMMUTABILITY,
+                kind=FailureKind.INPUT_MUTATION,
+                message=f"Read-only input buffer[{buf_idx}] was silently mutated in-place",
+                case=case,
+            )
 
     # 3. Compare outputs (and mutated tensors / out_tensor).
     mismatch_kind = (
@@ -303,10 +344,16 @@ def evaluate_case(
                 max_rel_err=cmp_out.max_rel_err,
             )
 
-    if spec.inplace:
+    # Compare every mutated input tensor (either `spec.inplace` or per-input `t.mutates=True`).
+    mutated_input_indices = [
+        i for i, t_spec in enumerate(spec.inputs) if spec.inplace or t_spec.mutates
+    ]
+    if mutated_input_indices:
+        adv_mut = tuple(mat.adversarial_tensors[i] for i in mutated_input_indices)
+        ref_mut = tuple(ref_inputs[i] for i in mutated_input_indices)
         cmp_in = compare_outputs(
-            mat.adversarial_tensors,
-            ref_inputs,
+            adv_mut,
+            ref_mut,
             rtol=spec.rtol,
             atol=spec.atol,
             mismatch_kind=mismatch_kind,
@@ -325,11 +372,53 @@ def evaluate_case(
     return None
 
 
+def _patch_tensor_layout(
+    spec: KernelSpec,
+    case: FuzzCase,
+    input_idx: int,
+    layout: LayoutKind,
+) -> FuzzCase | None:
+    """Apply a specific adversarial layout to ``case.tensors[input_idx]`` if valid."""
+    if input_idx >= len(case.tensors) or input_idx >= len(spec.inputs):
+        return None
+    t_spec = spec.inputs[input_idx]
+    tc = case.tensors[input_idx]
+    if not t_spec.allow_non_contiguous or tc.alias_of is not None:
+        return None
+    if layout == LayoutKind.BROADCAST_ZERO_STRIDE and not (
+        t_spec.allow_broadcast
+        and not t_spec.mutates
+        and not spec.inplace
+        and any(d > 1 for d in tc.shape)
+    ):
+        return None
+    if layout in (LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED) and len(tc.shape) < 2:
+        return None
+    bdims = (
+        (next(i for i, d in enumerate(tc.shape) if d > 1),)
+        if layout == LayoutKind.BROADCAST_ZERO_STRIDE
+        else ()
+    )
+    tdims = (len(tc.shape) - 2, len(tc.shape) - 1) if layout == LayoutKind.TRANSPOSED else None
+    patched = replace(
+        tc,
+        layout=layout,
+        offset=max(tc.offset, 3),
+        row_pad=3 if layout == LayoutKind.STRIDED_GAP else 0,
+        step=2 if layout == LayoutKind.NON_UNIT_LAST_STRIDE else 1,
+        transpose_dims=tdims,
+        broadcast_dims=bdims,
+    )
+    new_ts = list(case.tensors)
+    new_ts[input_idx] = patched
+    return replace(case, tensors=tuple(new_ts))
+
+
 def _build_deterministic_schedule(
     spec: KernelSpec,
     config: FuzzConfig,
 ) -> list[FuzzCase]:
-    """Build a deterministic schedule guaranteeing coverage of every enabled layout/contract."""
+    """Build a deterministic schedule guaranteeing coverage of every enabled contract & input."""
     contracts = _active_contracts(spec, config)
     if not contracts:
         return []
@@ -337,57 +426,51 @@ def _build_deterministic_schedule(
     cases: list[FuzzCase] = []
     trial_seed = config.seed
 
-    # Phase 1: Guaranteed coverage of core adversarial layouts & edge cases so small trial
-    # budgets never miss a layout due to RNG variance.
-    if ContractKind.STRIDE_VIEW in contracts:
-        guaranteed_layouts = [
+    # Phase 0: Guaranteed 1 trial for EVERY enabled contract FIRST so small `trials` budgets
+    # never silently starve ALIASING, CUDA_GRAPH, SYNC_TRAP, or INPUT_IMMUTABILITY!
+    for c in contracts:
+        case = generate_fuzz_case(
+            spec,
+            c,
+            trial_seed,
+            device=config.device,
+            allow_zero_length=config.allow_zero_length,
+        )
+        trial_seed += 1
+        if c == ContractKind.PRECISION_STABILITY:
+            case = replace(
+                case,
+                tensors=tuple(
+                    replace(tc, distribution=ValueDist.EXTREME_LARGE) for tc in case.tensors
+                ),
+            )
+        cases.append(case)
+
+    # Phase 1: Guaranteed coverage of every core adversarial layout across ALL eligible inputs
+    # (never patching only input 0!).
+    if ContractKind.STRIDE_VIEW in contracts and spec.inputs:
+        guaranteed_layouts = (
             LayoutKind.SLICE_OFFSET,
             LayoutKind.STRIDED_GAP,
             LayoutKind.TRANSPOSED,
             LayoutKind.NON_UNIT_LAST_STRIDE,
             LayoutKind.BROADCAST_ZERO_STRIDE,
-        ]
-        for layout in guaranteed_layouts:
-            base = generate_fuzz_case(
-                spec,
-                ContractKind.STRIDE_VIEW,
-                trial_seed,
-                device=config.device,
-                allow_zero_length=False,
-            )
-            trial_seed += 1
-            if base.tensors and spec.inputs[0].allow_non_contiguous:
-                t0 = base.tensors[0]
-                if layout == LayoutKind.BROADCAST_ZERO_STRIDE and not (
-                    spec.inputs[0].allow_broadcast
-                    and not spec.inputs[0].mutates
-                    and not spec.inplace
-                    and any(d > 1 for d in t0.shape)
-                ):
-                    continue
-                if layout in (LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED) and len(t0.shape) < 2:
-                    continue
-                bdims = (
-                    (next(i for i, d in enumerate(t0.shape) if d > 1),)
-                    if layout == LayoutKind.BROADCAST_ZERO_STRIDE
-                    else ()
+        )
+        for input_idx in range(len(spec.inputs)):
+            if not spec.inputs[input_idx].allow_non_contiguous:
+                continue
+            for layout in guaranteed_layouts:
+                base = generate_fuzz_case(
+                    spec,
+                    ContractKind.STRIDE_VIEW,
+                    trial_seed,
+                    device=config.device,
+                    allow_zero_length=False,
                 )
-                tdims = (
-                    (len(t0.shape) - 2, len(t0.shape) - 1)
-                    if layout == LayoutKind.TRANSPOSED
-                    else None
-                )
-                patched_t0 = replace(
-                    t0,
-                    layout=layout,
-                    offset=max(t0.offset, 3),
-                    row_pad=3 if layout == LayoutKind.STRIDED_GAP else 0,
-                    step=2 if layout == LayoutKind.NON_UNIT_LAST_STRIDE else 1,
-                    transpose_dims=tdims,
-                    broadcast_dims=bdims,
-                )
-                base = replace(base, tensors=(patched_t0, *base.tensors[1:]))
-            cases.append(base)
+                trial_seed += 1
+                patched = _patch_tensor_layout(spec, base, input_idx, layout)
+                if patched is not None:
+                    cases.append(patched)
 
     # Guaranteed zero-length trial when permitted by spec & config.
     if (
@@ -426,33 +509,6 @@ def _build_deterministic_schedule(
             replace(zcase, tensors=tuple(z_tensors), dim_values=tuple(sorted(dmap.items())))
         )
 
-    # Guaranteed precision-stability extreme trial for low-precision dtypes.
-    if ContractKind.PRECISION_STABILITY in contracts:
-        pcase = generate_fuzz_case(
-            spec,
-            ContractKind.PRECISION_STABILITY,
-            trial_seed,
-            device=config.device,
-            allow_zero_length=False,
-        )
-        trial_seed += 1
-        p_tensors = tuple(replace(tc, distribution=ValueDist.EXTREME_LARGE) for tc in pcase.tensors)
-        cases.append(replace(pcase, tensors=p_tensors))
-
-    # Guaranteed single trial for every other enabled contract (CANARY_WRITE, ALIASING,
-    # CUDA_GRAPH, SYNC_TRAP, INPUT_IMMUTABILITY).
-    for c in contracts:
-        cases.append(
-            generate_fuzz_case(
-                spec,
-                c,
-                trial_seed,
-                device=config.device,
-                allow_zero_length=config.allow_zero_length,
-            )
-        )
-        trial_seed += 1
-
     # Phase 2: Fill remaining budget up to config.trials round-robin across contracts.
     idx = 0
     while len(cases) < config.trials:
@@ -469,7 +525,9 @@ def _build_deterministic_schedule(
         trial_seed += 1
         idx += 1
 
-    return cases[: max(config.trials, len(contracts))]
+    # Always keep at least Phase 0 (all active contracts); respect config.trials above that.
+    limit = max(config.trials, len(contracts))
+    return cases[:limit]
 
 
 def fuzz_kernel(

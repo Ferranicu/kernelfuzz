@@ -109,18 +109,8 @@ def collect_environment_info() -> dict[str, str]:
 
 def _torch_functional_targets(device: str) -> list[AuditTarget]:
     """Curated set of core ``torch.nn.functional`` / ``torch`` ops relevant to LLM workloads."""
-    # On CPU, fp16/bf16 support is full for these ops; keep dims moderate for fast CI & Colab runs.
     dtypes_3 = (torch.float32, torch.float16, torch.bfloat16)
     _ = device
-
-    def _layer_norm(x: torch.Tensor) -> torch.Tensor:
-        return F.layer_norm(x, (x.shape[-1],))
-
-    def _rms_norm(x: torch.Tensor) -> torch.Tensor:
-        return F.rms_norm(x, (x.shape[-1],))
-
-    def _softmax(x: torch.Tensor) -> torch.Tensor:
-        return F.softmax(x, dim=-1)
 
     return [
         AuditTarget(
@@ -148,35 +138,39 @@ def _torch_functional_targets(device: str) -> list[AuditTarget]:
         AuditTarget(
             suite="torch",
             name="torch.nn.functional.softmax",
-            fn=_softmax,
+            fn=F.softmax,
             spec=KernelSpec(
                 name="torch.nn.functional.softmax",
                 inputs=(TensorSpec("x", ("M", "N"), dtypes=dtypes_3),),
                 dim_specs={"M": DimSpec("M", 1, 33), "N": DimSpec("N", 1, 65)},
                 target_import="torch.nn.functional:softmax",
-                static_kwargs={},
+                static_kwargs={"dim": -1},
                 max_extreme_magnitude=50.0,
             ),
         ),
         AuditTarget(
             suite="torch",
             name="torch.nn.functional.layer_norm",
-            fn=_layer_norm,
+            fn=F.layer_norm,
             spec=KernelSpec(
                 name="torch.nn.functional.layer_norm",
                 inputs=(TensorSpec("x", ("M", "N"), dtypes=dtypes_3),),
                 dim_specs={"M": DimSpec("M", 1, 33), "N": DimSpec("N", 2, 65)},
+                kwargs_factory=lambda ts: {"normalized_shape": (ts[0].shape[-1],)},
+                target_import="torch.nn.functional:layer_norm",
                 max_extreme_magnitude=200.0,
             ),
         ),
         AuditTarget(
             suite="torch",
             name="torch.nn.functional.rms_norm",
-            fn=_rms_norm,
+            fn=F.rms_norm,
             spec=KernelSpec(
                 name="torch.nn.functional.rms_norm",
                 inputs=(TensorSpec("x", ("M", "N"), dtypes=dtypes_3),),
                 dim_specs={"M": DimSpec("M", 1, 33), "N": DimSpec("N", 2, 65)},
+                kwargs_factory=lambda ts: {"normalized_shape": (ts[0].shape[-1],)},
+                target_import="torch.nn.functional:rms_norm",
                 max_extreme_magnitude=200.0,
             ),
         ),

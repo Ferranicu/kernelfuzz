@@ -65,7 +65,11 @@ def _rebuild_case_with_dims(
 def _valid_dim_value(val: int, min_size: int, max_size: int, multiple_of: int) -> int:
     val = max(min_size, min(max_size, val))
     if multiple_of > 1 and val != 0:
-        val = max(min_size, (val // multiple_of) * multiple_of)
+        floored = (val // multiple_of) * multiple_of
+        if floored >= min_size:
+            return floored
+        ceiled = ((min_size + multiple_of - 1) // multiple_of) * multiple_of
+        return min(max_size, ceiled)
     return val
 
 

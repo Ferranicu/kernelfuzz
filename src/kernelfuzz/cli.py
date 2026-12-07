@@ -94,16 +94,14 @@ def _cmd_verify_repro(args: argparse.Namespace) -> int:
     path = Path(args.repro_path)
     source = path.read_text(encoding="utf-8")
     assert_zero_kernelfuzz_imports(source)
-    codes: list[int] = []
-    for _ in range(args.repeat):
-        res = run_reproducer_subprocess(source, cwd=Path.cwd())
-        codes.append(res.returncode)
-    if all(c != 0 for c in codes):
+    results = [run_reproducer_subprocess(source, cwd=Path.cwd()) for _ in range(args.repeat)]
+    if all(r.failed_as_expected for r in results):
         print(
             f"VERIFIED: {path} has 0 kernelfuzz imports and reproduced failure "
             f"{args.repeat}/{args.repeat} times in fresh subprocesses."
         )
         return 0
+    codes = [r.returncode for r in results]
     print(f"NOT REPRODUCED: {path} exited with codes {codes}", file=sys.stderr)
     return 1
 

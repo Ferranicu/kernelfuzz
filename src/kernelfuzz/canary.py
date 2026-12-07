@@ -56,7 +56,9 @@ def fill_canary_pattern(storage: torch.Tensor) -> None:
     elif dt == torch.uint8:
         storage.fill_(0xA5)
     elif dt == torch.bool:
-        storage.fill_(True)
+        # Use non-0/1 byte sentinel 0xA5 so OOB writes of either False (0x00) or True (0x01)
+        # are caught by bit-exact comparison.
+        storage.view(torch.uint8).fill_(0xA5)
     else:
         raise ValueError(f"Unsupported canary dtype: {dt}")
 

@@ -47,9 +47,21 @@ def _is_suspended() -> bool:
 def _check_sync(op_name: str, tensor: torch.Tensor | None = None) -> None:
     if not _is_trapping() or _is_suspended():
         return
-    if tensor is not None and op_name == "Tensor.to":
-        return
+    _ = tensor
     raise HiddenSyncError(op_name)
+
+
+def _is_cpu_target(args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    device_arg = kwargs.get("device")
+    if device_arg is None and args:
+        first = args[0]
+        if isinstance(first, (str, torch.device)):
+            device_arg = first
+    if isinstance(device_arg, str):
+        return device_arg.startswith("cpu")
+    if isinstance(device_arg, torch.device):
+        return device_arg.type == "cpu"
+    return False
 
 
 def _install_python_patches() -> None:
@@ -63,8 +75,15 @@ def _install_python_patches() -> None:
         orig_tolist: Callable[..., Any] = torch.Tensor.tolist
         orig_numpy: Callable[..., Any] = torch.Tensor.numpy
         orig_bool: Callable[..., bool] = torch.Tensor.__bool__
+        orig_int: Callable[..., int] = torch.Tensor.__int__
+        orig_float: Callable[..., float] = torch.Tensor.__float__
         orig_cpu: Callable[..., torch.Tensor] = torch.Tensor.cpu
+        orig_to: Callable[..., torch.Tensor] = torch.Tensor.to
+        orig_t_nonzero: Callable[..., Any] = torch.Tensor.nonzero
+        orig_nonzero: Callable[..., Any] = torch.nonzero
         orig_cuda_sync: Callable[..., None] = torch.cuda.synchronize
+        orig_stream_sync: Callable[..., None] = torch.cuda.Stream.synchronize
+        orig_event_sync: Callable[..., None] = torch.cuda.Event.synchronize
 
         def wrapped_item(self: torch.Tensor) -> Any:
             _check_sync("Tensor.item", self)
@@ -82,21 +101,57 @@ def _install_python_patches() -> None:
             _check_sync("Tensor.__bool__", self)
             return orig_bool(self)
 
+        def wrapped_int(self: torch.Tensor) -> int:
+            _check_sync("Tensor.__int__", self)
+            return orig_int(self)
+
+        def wrapped_float(self: torch.Tensor) -> float:
+            _check_sync("Tensor.__float__", self)
+            return orig_float(self)
+
         def wrapped_cpu(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
             _check_sync("Tensor.cpu", self)
             return orig_cpu(self, *args, **kwargs)
 
+        def wrapped_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            if _is_cpu_target(args, kwargs):
+                _check_sync("Tensor.to('cpu')", self)
+            return orig_to(self, *args, **kwargs)
+
+        def wrapped_t_nonzero(self: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            _check_sync("Tensor.nonzero", self)
+            return orig_t_nonzero(self, *args, **kwargs)
+
+        def wrapped_nonzero(*args: Any, **kwargs: Any) -> Any:
+            _check_sync("torch.nonzero")
+            return orig_nonzero(*args, **kwargs)
+
         def wrapped_cuda_sync(*args: Any, **kwargs: Any) -> None:
             _check_sync("torch.cuda.synchronize")
             orig_cuda_sync(*args, **kwargs)
+
+        def wrapped_stream_sync(self: Any, *args: Any, **kwargs: Any) -> None:
+            _check_sync("torch.cuda.Stream.synchronize")
+            orig_stream_sync(self, *args, **kwargs)
+
+        def wrapped_event_sync(self: Any, *args: Any, **kwargs: Any) -> None:
+            _check_sync("torch.cuda.Event.synchronize")
+            orig_event_sync(self, *args, **kwargs)
 
         patches: list[tuple[object, str, Any, Any]] = [
             (torch.Tensor, "item", orig_item, wrapped_item),
             (torch.Tensor, "tolist", orig_tolist, wrapped_tolist),
             (torch.Tensor, "numpy", orig_numpy, wrapped_numpy),
             (torch.Tensor, "__bool__", orig_bool, wrapped_bool),
+            (torch.Tensor, "__int__", orig_int, wrapped_int),
+            (torch.Tensor, "__float__", orig_float, wrapped_float),
             (torch.Tensor, "cpu", orig_cpu, wrapped_cpu),
+            (torch.Tensor, "to", orig_to, wrapped_to),
+            (torch.Tensor, "nonzero", orig_t_nonzero, wrapped_t_nonzero),
+            (torch, "nonzero", orig_nonzero, wrapped_nonzero),
             (torch.cuda, "synchronize", orig_cuda_sync, wrapped_cuda_sync),
+            (torch.cuda.Stream, "synchronize", orig_stream_sync, wrapped_stream_sync),
+            (torch.cuda.Event, "synchronize", orig_event_sync, wrapped_event_sync),
         ]
         _ORIGINALS.clear()
         for target, attr, orig, wrapped in patches:

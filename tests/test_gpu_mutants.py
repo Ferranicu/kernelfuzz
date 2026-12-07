@@ -26,27 +26,23 @@ from kernelfuzz import (
     fuzz_kernel,
 )
 
+# Define Triton JIT kernels at module scope (never closing over local `tl` or using
+# non-Triton parameter annotations) for maximal Colab Triton compatibility.
+try:
+    import triton  # type: ignore[import-not-found]
+    import triton.language as tl  # type: ignore[import-not-found]
 
-def _require_cuda_and_triton() -> tuple[Any, Any]:
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device not available")
-    triton = pytest.importorskip("triton")
-    tl = pytest.importorskip("triton.language")
-    return triton, tl
+    _HAS_TRITON = True
+except ImportError:
+    triton = None
+    tl = None
+    _HAS_TRITON = False
 
 
-@pytest.mark.gpu
-def test_gpu_triton_bad_stride_mutant() -> None:
-    """Real Triton kernel assuming contiguous row stride is killed by STRIDE_VIEW."""
-    triton, tl = _require_cuda_and_triton()
+if _HAS_TRITON:
 
     @triton.jit  # type: ignore[untyped-decorator]
-    def _bad_stride_scale_kernel(
-        x_ptr: Any,
-        out_ptr: Any,
-        n_cols: int,
-        BLOCK: tl.constexpr,  # type: ignore[name-defined]
-    ) -> None:
+    def _bad_stride_scale_kernel(x_ptr, out_ptr, n_cols, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
         row = tl.program_id(0)
         cols = tl.arange(0, BLOCK)
         mask = cols < n_cols
@@ -55,12 +51,54 @@ def test_gpu_triton_bad_stride_mutant() -> None:
         vals = tl.load(x_ptr + offs, mask=mask, other=0.0)
         tl.store(out_ptr + offs, vals * 2.0, mask=mask)
 
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _oob_store_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def]
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        vals = tl.load(x_ptr + offs, mask=mask, other=0.0)
+        # Bug: forgets `mask=mask` on tl.store, spilling past slice into tail canary!
+        tl.store(out_ptr + offs, vals * 2.0)
+
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _clean_strided_scale_kernel(  # type: ignore[no-untyped-def]
+        x_ptr,
+        out_ptr,
+        stride_xm,
+        stride_xn,
+        stride_om,
+        stride_on,
+        n_cols,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < n_cols
+        x_offs = row * stride_xm + cols * stride_xn
+        o_offs = row * stride_om + cols * stride_on
+        vals = tl.load(x_ptr + x_offs, mask=mask, other=0.0)
+        tl.store(out_ptr + o_offs, vals * 2.0, mask=mask)
+
+
+def _require_cuda_and_triton() -> Any:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device not available")
+    if not _HAS_TRITON or triton is None:
+        pytest.skip("triton is not installed")
+    return triton
+
+
+@pytest.mark.gpu
+def test_gpu_triton_bad_stride_mutant() -> None:
+    """Real Triton kernel assuming contiguous row stride is killed by STRIDE_VIEW."""
+    tr = _require_cuda_and_triton()
+
     def bad_stride_op(x: torch.Tensor) -> torch.Tensor:
         out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         if x.numel() == 0:
             return out
         rows, cols = x.shape
-        block = int(triton.next_power_of_2(max(cols, 16)))
+        block = int(tr.next_power_of_2(max(cols, 16)))
         _bad_stride_scale_kernel[(rows,)](x, out, cols, BLOCK=block)
         return out
 
@@ -90,21 +128,7 @@ def test_gpu_triton_bad_stride_mutant() -> None:
 @pytest.mark.gpu
 def test_gpu_triton_oob_canary_write_mutant() -> None:
     """Real Triton kernel omitting store mask corrupts parent canary guard band."""
-    triton, tl = _require_cuda_and_triton()
-
-    @triton.jit  # type: ignore[untyped-decorator]
-    def _oob_store_kernel(
-        x_ptr: Any,
-        out_ptr: Any,
-        n_elements: int,
-        BLOCK: tl.constexpr,  # type: ignore[name-defined]
-    ) -> None:
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n_elements
-        vals = tl.load(x_ptr + offs, mask=mask, other=0.0)
-        # Bug: forgets `mask=mask` on tl.store, spilling past slice into tail canary!
-        tl.store(out_ptr + offs, vals * 2.0)
+    tr = _require_cuda_and_triton()
 
     def oob_store_op(x: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         target = out if out is not None else torch.empty_like(x)
@@ -113,14 +137,16 @@ def test_gpu_triton_oob_canary_write_mutant() -> None:
         x_c = x.contiguous()
         n = x_c.numel()
         block = 8
-        grid = (triton.cdiv(n, block),)
+        grid = (tr.cdiv(n, block),)
         _oob_store_kernel[grid](x_c, target, n, BLOCK=block)
         return target
 
     spec = KernelSpec(
         name="gpu_triton_oob_canary_write",
         inputs=(TensorSpec("x", ("N",), dtypes=(torch.float32,)),),
-        # Non-multiple of 8 so unmasked tail spills safely inside the 8+ element tail canary.
+        # Non-multiple of 8; disable shrinking so out_tail_canary stays >= 8 elements,
+        # ensuring the unmasked tail spills safely inside the parent canary guard band
+        # rather than overflowing off the end of CUDA memory.
         dim_specs={"N": DimSpec("N", 3, 15)},
         supports_out=True,
     )
@@ -132,6 +158,7 @@ def test_gpu_triton_oob_canary_write_mutant() -> None:
             seed=1,
             device="cuda",
             contracts=(ContractKind.CANARY_WRITE,),
+            shrink=False,
         ),
     )
     assert not report.passed, "Triton unmasked-store mutant escaped canary detection!"
@@ -145,9 +172,6 @@ def test_gpu_cuda_graph_stale_pointer_mutant() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA device not available")
 
-    # Simulates an external scratch buffer allocated outside the CUDA Graph's private pool
-    # during warmup, captured by raw CUDA pointer inside the graph, then freed before replay
-    # so `empty_cache()` + NaN poison reallocation overwrites its memory!
     external_holder: list[torch.Tensor] = []
 
     def stale_ptr_gpu_op(x: torch.Tensor) -> torch.Tensor:
@@ -219,33 +243,14 @@ def test_gpu_cuda_hidden_sync_mutant() -> None:
 @pytest.mark.gpu
 def test_gpu_triton_clean_kernel_zero_false_positives() -> None:
     """Clean strided + masked Triton kernel passes all contracts on GPU with 0 false positives."""
-    triton, tl = _require_cuda_and_triton()
-
-    @triton.jit  # type: ignore[untyped-decorator]
-    def _clean_strided_scale_kernel(
-        x_ptr: Any,
-        out_ptr: Any,
-        stride_xm: int,
-        stride_xn: int,
-        stride_om: int,
-        stride_on: int,
-        n_cols: int,
-        BLOCK: tl.constexpr,  # type: ignore[name-defined]
-    ) -> None:
-        row = tl.program_id(0)
-        cols = tl.arange(0, BLOCK)
-        mask = cols < n_cols
-        x_offs = row * stride_xm + cols * stride_xn
-        o_offs = row * stride_om + cols * stride_on
-        vals = tl.load(x_ptr + x_offs, mask=mask, other=0.0)
-        tl.store(out_ptr + o_offs, vals * 2.0, mask=mask)
+    tr = _require_cuda_and_triton()
 
     def clean_triton_op(x: torch.Tensor, *, out: torch.Tensor | None = None) -> torch.Tensor:
         target = out if out is not None else torch.empty(x.shape, dtype=x.dtype, device=x.device)
         if x.numel() == 0:
             return target
         rows, cols = x.shape
-        block = int(triton.next_power_of_2(max(cols, 16)))
+        block = int(tr.next_power_of_2(max(cols, 16)))
         _clean_strided_scale_kernel[(rows,)](
             x,
             target,

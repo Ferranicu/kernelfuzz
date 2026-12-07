@@ -16,7 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import torch
+
 from kernelfuzz.canary import _compute_layout_geometry
+from kernelfuzz.oracle import DEFAULT_TOLERANCES
 from kernelfuzz.spec import (
     FailureKind,
     FailureRecord,
@@ -24,6 +27,18 @@ from kernelfuzz.spec import (
     LayoutKind,
     TensorCase,
     ValueDist,
+    dtype_from_name,
+)
+
+# Errors indicating a broken generated script rather than a reproduced kernel violation.
+_HARNESS_BUG_ERRORS: tuple[str, ...] = (
+    "SyntaxError:",
+    "IndentationError:",
+    "NameError:",
+    "AttributeError:",
+    "TypeError:",
+    "ImportError:",
+    "ModuleNotFoundError:",
 )
 
 
@@ -47,11 +62,55 @@ def _import_line(target_import: str) -> str:
     return f"import {target_import} as kernel_fn"
 
 
+def _resolve_tolerances(
+    spec: KernelSpec,
+    case_tensors: tuple[TensorCase, ...],
+    *,
+    precision_mode: bool = False,
+) -> tuple[float, float]:
+    dtypes = [dtype_from_name(tc.dtype) for tc in case_tensors]
+    if precision_mode:
+        has_bf16 = any(dt == torch.bfloat16 for dt in dtypes)
+        rtol = spec.rtol if spec.rtol is not None else (6e-2 if has_bf16 else 3e-2)
+        atol = spec.atol if spec.atol is not None else (6e-2 if has_bf16 else 3e-2)
+        return rtol, atol
+
+    # Pick tightest/matching tolerance for the primary floating-point dtype.
+    fp_dtypes = [dt for dt in dtypes if dt.is_floating_point]
+    if fp_dtypes:
+        def_rtol, def_atol = DEFAULT_TOLERANCES.get(fp_dtypes[0], (1e-4, 1e-5))
+    else:
+        def_rtol, def_atol = (0.0, 0.0)
+    return (
+        def_rtol if spec.rtol is None else spec.rtol,
+        def_atol if spec.atol is None else spec.atol,
+    )
+
+
+def _resolve_emitted_kwargs(spec: KernelSpec, failure: FailureRecord) -> dict[str, Any]:
+    kwargs = failure.case.kwargs_dict
+    if spec.kwargs_factory is not None:
+        dummy_refs = tuple(
+            torch.empty(tc.shape, dtype=dtype_from_name(tc.dtype)) for tc in failure.case.tensors
+        )
+        kwargs.update(spec.kwargs_factory(dummy_refs))
+    return kwargs
+
+
+def _resolve_out_shape(spec: KernelSpec, failure: FailureRecord) -> tuple[int, ...]:
+    if not failure.case.tensors:
+        return ()
+    if spec.out_shape_fn is not None:
+        dummy_refs = tuple(
+            torch.empty(tc.shape, dtype=dtype_from_name(tc.dtype)) for tc in failure.case.tensors
+        )
+        return tuple(spec.out_shape_fn(dummy_refs))
+    return failure.case.tensors[0].shape
+
+
 def _dist_expr(tc: TensorCase, var: str) -> list[str]:
     """Emit concise pure-PyTorch lines producing logical tensor ``var``."""
     dt = f"torch.{tc.dtype}"
-    dev = repr(tc.device if hasattr(tc, "device") else "cpu")
-    _ = dev
     shape_s = repr(tc.shape)
     if any(d == 0 for d in tc.shape):
         return [f"{var} = torch.empty({shape_s}, dtype={dt}, device=device)"]
@@ -64,7 +123,8 @@ def _dist_expr(tc: TensorCase, var: str) -> list[str]:
     if tc.dtype.startswith(("int", "uint")):
         lo, hi = (0, 8)
         if tc.value_range is not None:
-            lo, hi = int(tc.value_range[0]), max(int(tc.value_range[1]), int(tc.value_range[0]) + 1)
+            lo = int(tc.value_range[0])
+            hi = max(int(tc.value_range[1]), lo + 1)
         return [
             f"{var} = torch.randint({lo}, {hi}, {shape_s}, generator=g, dtype=torch.int64)"
             f".to(dtype={dt}, device=device)"
@@ -106,7 +166,11 @@ def _dist_expr(tc: TensorCase, var: str) -> list[str]:
             if tc.max_extreme_magnitude is not None
             else (300.0 if tc.dtype == "float16" else 1000.0)
         )
-        expr = f"(torch.randn({shape_s}, generator=g) * 0.01 + {mag!r})"
+        return [
+            f"{var} = (torch.randn({shape_s}, generator=g) * 0.01).to(dtype={dt}, device=device)",
+            f"if {var}.numel(): {var}.reshape(-1)[0] = {mag!r}",
+            f"if {var}.numel() > 1: {var}.reshape(-1)[-1] = {-mag * 0.99!r}",
+        ]
     else:
         expr = f"torch.randn({shape_s}, generator=g)"
 
@@ -122,8 +186,16 @@ def _canary_fill_line(parent_var: str, dtype_name: str) -> str:
         return f"{parent_var}.view(torch.int16).fill_(0x7FC7)"
     if dtype_name == "float64":
         return f"{parent_var}.view(torch.int64).fill_(0x7FF8000000001337)"
+    if dtype_name == "int64":
+        return f"{parent_var}.fill_(0x5A5A5A5A5A5A5A5A)"
+    if dtype_name == "int32":
+        return f"{parent_var}.fill_(0x5A5A5A5A)"
+    if dtype_name == "int16":
+        return f"{parent_var}.fill_(0x5A5A)"
+    if dtype_name == "uint8":
+        return f"{parent_var}.fill_(0xA5)"
     if dtype_name == "bool":
-        return f"{parent_var}.fill_(True)"
+        return f"{parent_var}.view(torch.uint8).fill_(0xA5)"
     return f"{parent_var}.fill_(0x5A)"
 
 
@@ -137,10 +209,10 @@ def _raw_view_expr(var: str, dtype_name: str) -> str:
     return f"{var}.view(torch.uint8)"
 
 
-def _format_kwargs(extra_kwargs: tuple[tuple[str, Any], ...]) -> str:
-    if not extra_kwargs:
+def _format_kwargs(kwargs: dict[str, Any]) -> str:
+    if not kwargs:
         return ""
-    parts = [f"{k}={v!r}" for k, v in extra_kwargs]
+    parts = [f"{k}={v!r}" for k, v in sorted(kwargs.items())]
     return ", " + ", ".join(parts)
 
 
@@ -149,8 +221,9 @@ def _tensor_view_block(
     tc: TensorCase,
     *,
     need_parent: bool,
+    compact: bool = False,
 ) -> tuple[list[str], str]:
-    """Build lines creating view ``x{idx}`` (and optional ``p{idx}``/``snap{idx}``)."""
+    """Build lines creating view ``x{idx}`` (and optional ``p{idx}``)."""
     var = f"x{idx}"
     if tc.alias_of is not None:
         base = f"x{tc.alias_of}"
@@ -178,16 +251,55 @@ def _tensor_view_block(
         return lines, var
 
     pvar = f"p{idx}"
-    lines.append(f"{pvar} = torch.empty({parent_numel}, dtype=torch.{tc.dtype}, device=device)")
-    lines.append(_canary_fill_line(pvar, tc.dtype))
+    fill_stmt = _canary_fill_line(pvar, tc.dtype)
+    if compact:
+        lines.append(
+            f"{pvar} = torch.empty({parent_numel}, dtype=torch.{tc.dtype}, device=device); "
+            f"{fill_stmt}"
+        )
+    else:
+        lines.append(f"{pvar} = torch.empty({parent_numel}, dtype=torch.{tc.dtype}, device=device)")
+        lines.append(fill_stmt)
     lines.append(f"{var} = torch.as_strided({pvar}, {tc.shape!r}, {strides!r}, {storage_offset})")
     if tc.numel > 0:
         if tc.layout == LayoutKind.BROADCAST_ZERO_STRIDE and any(s == 0 for s in strides):
             sl = ", ".join("0" if s == 0 else ":" for s in strides)
             lines.append(f"{var}[{sl}].copy_(d{idx}[{sl}])")
+        elif tc.layout == LayoutKind.OVERLAPPING_STRIDE:
+            lines.append(
+                f"idx{idx} = torch.tensor([{storage_offset}], dtype=torch.int64, device=device)"
+            )
+            lines.append(
+                f"for _d, _s in zip({tc.shape!r}, {strides!r}): "
+                f"idx{idx} = (idx{idx}.unsqueeze(-1) + torch.arange(_d, device=device) * _s)"
+                f".reshape(-1)"
+            )
+            lines.append(f"pos{idx} = torch.unique(idx{idx}, sorted=True)")
+            lines.append(f"{pvar}[pos{idx}] = d{idx}.reshape(-1)[:pos{idx}.numel()]")
         else:
             lines.append(f"{var}.copy_(d{idx})")
     return lines, var
+
+
+def _emit_tuple_check_lines(rtol: float, atol: float, label: str) -> list[str]:
+    """Emit compact comparison lines supporting single tensor or tuple/list outputs."""
+    return [
+        "def _check(a_raw, e_raw):",
+        "    a_ts = (a_raw,) if isinstance(a_raw, torch.Tensor) else tuple(a_raw)",
+        "    e_ts = (e_raw,) if isinstance(e_raw, torch.Tensor) else tuple(e_raw)",
+        f"    assert len(a_ts) == len(e_ts), '{label}: output count mismatch'",
+        "    for a, e in zip(a_ts, e_ts):",
+        f"        assert a.shape == e.shape and a.dtype == e.dtype, '{label}: shape/dtype'",
+        "        if a.is_floating_point():",
+        f"            assert torch.isnan(a).equal(torch.isnan(e)), '{label}: NaN mismatch'",
+        f"            assert torch.isposinf(a).equal(torch.isposinf(e)), '{label}: +Inf mismatch'",
+        f"            assert torch.isneginf(a).equal(torch.isneginf(e)), '{label}: -Inf mismatch'",
+        "            m = torch.isfinite(a) & torch.isfinite(e)",
+        f"            assert torch.allclose("
+        f"a[m].float(), e[m].float(), rtol={rtol!r}, atol={atol!r}), '{label}: Output mismatch'",
+        "        else:",
+        f"            assert torch.equal(a.contiguous(), e.contiguous()), '{label}: Exact'",
+    ]
 
 
 def emit_standalone_reproducer(
@@ -199,8 +311,10 @@ def emit_standalone_reproducer(
     """Emit a self-contained 20-40 line Python reproducer with zero kernelfuzz imports."""
     case = failure.case
     target_import = resolve_target_import(fn, spec)
-    kw_str = _format_kwargs(case.extra_kwargs)
+    resolved_kwargs = _resolve_emitted_kwargs(spec, failure)
+    kw_str = _format_kwargs(resolved_kwargs)
     kind = failure.kind
+    compact = len(case.tensors) >= 3
 
     lines: list[str] = [
         f'"""Standalone reproducer for {spec.name} ({kind.value}, seed={case.seed})."""',
@@ -214,7 +328,7 @@ def emit_standalone_reproducer(
     if kind == FailureKind.HIDDEN_HOST_SYNC:
         arg_vars: list[str] = []
         for i, tc in enumerate(case.tensors):
-            blk, v = _tensor_view_block(i, tc, need_parent=False)
+            blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
             lines.extend(blk)
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
@@ -224,20 +338,20 @@ def emit_standalone_reproducer(
                 "    def _raise(*_a, **_k):",
                 '        raise RuntimeError(f"Hidden host sync via {op}")',
                 "    return _raise",
-                "",
-                "sync_attrs = ('item', 'tolist', 'numpy', '__bool__', 'cpu')",
-                "orig = {k: getattr(torch.Tensor, k) for k in sync_attrs}",
-                "if device.type == 'cuda':",
-                "    torch.cuda.set_sync_debug_mode('error')",
-                "for k in sync_attrs:",
-                "    setattr(torch.Tensor, k, _trap(k))",
+                "t_attrs = ('item', 'tolist', 'numpy', '__bool__', '__int__', '__float__', "
+                "'cpu', 'nonzero')",
+                "orig_t = {k: getattr(torch.Tensor, k) for k in t_attrs}",
+                "orig_cs, orig_nz = torch.cuda.synchronize, torch.nonzero",
+                "if device.type == 'cuda': torch.cuda.set_sync_debug_mode('error')",
+                "for k in t_attrs: setattr(torch.Tensor, k, _trap(k))",
+                "torch.cuda.synchronize = _trap('cuda.synchronize'); "
+                "torch.nonzero = _trap('nonzero')",
                 "try:",
                 f"    kernel_fn({args_s}{kw_str})",
                 "finally:",
-                "    for k, fn_orig in orig.items():",
-                "        setattr(torch.Tensor, k, fn_orig)",
-                "    if device.type == 'cuda':",
-                "        torch.cuda.set_sync_debug_mode(0)",
+                "    for k, fn0 in orig_t.items(): setattr(torch.Tensor, k, fn0)",
+                "    torch.cuda.synchronize, torch.nonzero = orig_cs, orig_nz",
+                "    if device.type == 'cuda': torch.cuda.set_sync_debug_mode(0)",
                 'raise SystemExit("Did not trigger hidden host sync")',
             ]
         )
@@ -250,100 +364,100 @@ def emit_standalone_reproducer(
     ):
         arg_vars = []
         for i, tc in enumerate(case.tensors):
-            blk, v = _tensor_view_block(i, tc, need_parent=False)
+            blk, v = _tensor_view_block(i, tc, need_parent=False, compact=compact)
             lines.extend(blk)
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
+        rtol, atol = _resolve_tolerances(spec, case.tensors)
+        lines.extend(
+            [
+                f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
+                "g2 = torch.Generator().manual_seed(0x5F3759DF)",
+                "def _nxt(t):",
+                "    if t.numel() == 0: return torch.empty_like(t)",
+                "    if t.dtype == torch.bool: return torch.randint("
+                "0, 2, t.shape, generator=g2, dtype=torch.int8).to(torch.bool).to(device)",
+                "    if t.is_floating_point(): return (t * -0.5 + ("
+                "torch.randn(t.shape, generator=g2) * 0.75 + 1.25)"
+                ".to(device=device, dtype=t.dtype)).to(t.dtype)",
+                "    return torch.randint(0, 8, t.shape, generator=g2, dtype=torch.int64)"
+                ".to(device=device, dtype=t.dtype)",
+                "in2 = tuple(_nxt(t) for t in in1)",
+                "_cl = lambda o: (o.clone(),) if isinstance(o, torch.Tensor) "
+                "else tuple(t.clone() for t in o)",
+                "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
+                f"eager1, eager2 = _cl(kernel_fn(*e1_in{kw_str})), _cl(kernel_fn(*e2_in{kw_str}))",
+                "static = tuple(t.clone() for t in in1)",
+            ]
+        )
         if case.device.startswith("cuda"):
             lines.extend(
                 [
-                    f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
-                    "g2 = torch.Generator().manual_seed(0x5F3759DF)",
-                    "in2 = tuple((t * -0.5 + (torch.randn(t.shape, generator=g2) * 0.75 + 1.25)"
-                    ".to(device=device, dtype=t.dtype)).to(t.dtype) if t.numel() else t.clone() "
-                    "for t in in1)",
-                    "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
-                    f"eager1 = kernel_fn(*e1_in{kw_str}).clone()",
-                    f"eager2 = kernel_fn(*e2_in{kw_str}).clone()",
-                    "static = tuple(t.clone() for t in in1)",
                     "graph = torch.cuda.CUDAGraph()",
-                    "with torch.cuda.graph(graph):",
-                    f"    sout = kernel_fn(*static{kw_str})",
-                    "gc.collect()",
-                    "torch.cuda.empty_cache()",
+                    f"with torch.cuda.graph(graph): sout = kernel_fn(*static{kw_str})",
+                    "gc.collect(); torch.cuda.empty_cache()",
                     "poison = [torch.full((65536,), float('nan'), device=device) for _ in (0, 1)]",
                     "for s, src in zip(static, in1): s.copy_(src)",
-                    "graph.replay()",
-                    "r1 = sout.clone()",
+                    "graph.replay(); r1 = _cl(sout)",
                     "for s, src in zip(static, in2): s.copy_(src)",
-                    "graph.replay()",
-                    "torch.cuda.synchronize()",
-                    "r2 = sout.clone()",
-                    "assert torch.isfinite(r1).equal(torch.isfinite(eager1)), 'Replay 1 finite'",
-                    "assert torch.allclose(r1, eager1, rtol=2e-2, atol=2e-2), 'Replay 1 mismatch'",
-                    "assert torch.isfinite(r2).equal(torch.isfinite(eager2)), 'Replay 2 finite'",
-                    "assert torch.allclose(r2, eager2, rtol=2e-2, atol=2e-2), 'Replay 2 mismatch'",
+                    "graph.replay(); torch.cuda.synchronize(); r2 = _cl(sout)",
                 ]
             )
         else:
             lines.extend(
                 [
-                    f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
-                    "g2 = torch.Generator().manual_seed(0x5F3759DF)",
-                    "in2 = tuple((t * -0.5 + (torch.randn(t.shape, generator=g2) * 0.75 + 1.25)"
-                    ".to(device=device, dtype=t.dtype)).to(t.dtype) if t.numel() else t.clone() "
-                    "for t in in1)",
-                    "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
-                    f"eager1 = kernel_fn(*e1_in{kw_str}).clone()",
-                    f"eager2 = kernel_fn(*e2_in{kw_str}).clone()",
-                    "static = tuple(t.clone() for t in in1)",
                     f"_ = kernel_fn(*static{kw_str})",
                     "gc.collect()",
                     "poison = [torch.full((65536,), float('nan'), device=device) for _ in (0, 1)]",
                     "for s, src in zip(static, in1): s.copy_(src)",
-                    f"r1 = kernel_fn(*static{kw_str}).clone()",
+                    f"r1 = _cl(kernel_fn(*static{kw_str}))",
                     "for s, src in zip(static, in2): s.copy_(src)",
-                    f"r2 = kernel_fn(*static{kw_str}).clone()",
-                    "assert torch.isfinite(r1).equal(torch.isfinite(eager1)), 'Replay 1 finite'",
-                    "assert torch.allclose(r1, eager1, rtol=2e-2, atol=2e-2), 'Replay 1 mismatch'",
-                    "assert torch.isfinite(r2).equal(torch.isfinite(eager2)), 'Replay 2 finite'",
-                    "assert torch.allclose(r2, eager2, rtol=2e-2, atol=2e-2), 'Replay 2 mismatch'",
+                    f"r2 = _cl(kernel_fn(*static{kw_str}))",
                 ]
             )
+        lines.extend(
+            [
+                "for idx, (r, e) in enumerate([(r1, eager1), (r2, eager2)], 1):",
+                "    for a, b in zip(r, e):",
+                "        assert torch.isnan(a).equal(torch.isnan(b)) "
+                "and torch.isposinf(a).equal(torch.isposinf(b)) "
+                "and torch.isneginf(a).equal(torch.isneginf(b)), f'Replay {idx} non-finite'",
+                f"        m = torch.isfinite(a) & torch.isfinite(b); assert torch.allclose("
+                f"a[m].float(), b[m].float(), rtol={rtol!r}, atol={atol!r}), "
+                "f'Replay {idx} mismatch'",
+            ]
+        )
         return "\n".join(lines) + "\n"
 
     if kind == FailureKind.PRECISION_DIVERGENCE:
         arg_vars = []
         for i, tc in enumerate(case.tensors):
-            blk, v = _tensor_view_block(i, tc, need_parent=False)
+            blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
             lines.extend(blk)
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
         fp32_args = ", ".join(f"{v}.float() if {v}.is_floating_point() else {v}" for v in arg_vars)
+        rtol, atol = _resolve_tolerances(spec, case.tensors, precision_mode=True)
         lines.extend(
             [
-                "",
                 f"actual = kernel_fn({args_s}{kw_str})",
-                f"expected = kernel_fn({fp32_args}{kw_str}).to(actual.dtype)",
-                "if device.type == 'cuda':",
-                "    torch.cuda.synchronize()",
-                "assert actual.shape == expected.shape, 'Shape mismatch'",
-                "assert torch.isnan(actual).equal(torch.isnan(expected)), 'NaN mismatch vs fp32'",
-                "assert torch.isinf(actual).equal(torch.isinf(expected)), 'Inf mismatch vs fp32'",
-                "mask = torch.isfinite(actual) & torch.isfinite(expected)",
-                "assert torch.allclose(",
-                "    actual[mask], expected[mask], rtol=5e-2, atol=5e-2",
-                "), 'Precision divergence vs fp32'",
-                "print('Precision check passed (bug did not reproduce)')",
+                f"exp32 = kernel_fn({fp32_args}{kw_str})",
+                "if device.type == 'cuda': torch.cuda.synchronize()",
+                "a_ts = (actual,) if isinstance(actual, torch.Tensor) else tuple(actual)",
+                "e_ts = (exp32,) if isinstance(exp32, torch.Tensor) else tuple(exp32)",
+                "e_cast = tuple(e.to(a.dtype) if e.is_floating_point() and a.is_floating_point() "
+                "else e for a, e in zip(a_ts, e_ts))",
             ]
         )
+        lines.extend(_emit_tuple_check_lines(rtol, atol, "vs fp32"))
+        lines.append("_check(a_ts, e_cast)")
         return "\n".join(lines) + "\n"
 
     if kind == FailureKind.CANARY_CORRUPTION:
         arg_vars = []
         check_targets: list[tuple[str, str, tuple[int, ...], tuple[int, ...], int, int]] = []
         for i, tc in enumerate(case.tensors):
-            blk, v = _tensor_view_block(i, tc, need_parent=True)
+            blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
             lines.extend(blk)
             arg_vars.append(v)
             if tc.alias_of is None:
@@ -364,13 +478,14 @@ def emit_standalone_reproducer(
         out_arg = ""
         if case.out_mode == "canary_out" and case.tensors:
             t0 = case.tensors[0]
+            out_shape = _resolve_out_shape(spec, failure)
             out_layout = (
                 LayoutKind.STRIDED_GAP
-                if (case.out_row_pad > 0 and len(t0.shape) >= 2)
+                if (case.out_row_pad > 0 and len(out_shape) >= 2)
                 else LayoutKind.SLICE_OFFSET
             )
             o_strides, o_off, o_pnumel = _compute_layout_geometry(
-                t0.shape,
+                out_shape,
                 out_layout,
                 offset=0,
                 row_pad=case.out_row_pad,
@@ -380,47 +495,49 @@ def emit_standalone_reproducer(
                 transpose_dims=None,
                 broadcast_dims=(),
             )
-            lines.append(f"p_out = torch.empty({o_pnumel}, dtype=torch.{t0.dtype}, device=device)")
-            lines.append(_canary_fill_line("p_out", t0.dtype))
-            lines.append(f"out_v = torch.as_strided(p_out, {t0.shape!r}, {o_strides!r}, {o_off})")
-            if t0.numel > 0:
+            fill_out = _canary_fill_line("p_out", t0.dtype)
+            lines.append(
+                f"p_out = torch.empty({o_pnumel}, dtype=torch.{t0.dtype}, device=device); "
+                f"{fill_out}"
+            )
+            lines.append(f"out_v = torch.as_strided(p_out, {out_shape!r}, {o_strides!r}, {o_off})")
+            if all(d > 0 for d in out_shape):
                 lines.append("out_v.zero_()")
             lines.append(f"snap_p_out = {_raw_view_expr('p_out', t0.dtype)}.clone()")
-            check_targets.append(("p_out", t0.dtype, t0.shape, o_strides, o_off, o_pnumel))
+            check_targets.append(("p_out", t0.dtype, out_shape, o_strides, o_off, o_pnumel))
             out_arg = ", out=out_v"
 
         args_s = ", ".join(arg_vars)
         lines.append(f"kernel_fn({args_s}{out_arg}{kw_str})")
-        lines.append("if device.type == 'cuda':")
-        lines.append("    torch.cuda.synchronize()")
+        lines.append("if device.type == 'cuda': torch.cuda.synchronize()")
         lines.extend(
             [
-                "def _canary_mask(shape, strides, offset, n):",
+                "def _cmask(shape, strides, offset, n):",
                 "    m = torch.ones(n, dtype=torch.bool, device=device)",
                 "    if not any(d == 0 for d in shape):",
                 "        idx = torch.tensor([offset], dtype=torch.int64, device=device)",
                 "        for d, st in zip(shape, strides):",
-                "            if st:",
-                "                idx = (idx.unsqueeze(-1) + torch.arange(d, device=device) * st)",
-                "                idx = idx.reshape(-1)",
+                "            if st: idx = (idx.unsqueeze(-1) + "
+                "torch.arange(d, device=device) * st).reshape(-1)",
                 "        m[idx] = False",
                 "    return m",
             ]
         )
         for pvar, dt_name, sh, st, off, pn in check_targets:
             raw_cur = _raw_view_expr(pvar, dt_name)
-            lines.append(f"mask_{pvar} = _canary_mask({sh!r}, {st!r}, {off}, {pn})")
             lines.append(
-                f"assert ({raw_cur} == snap_{pvar})[mask_{pvar}].all(), 'Canary corrupt in {pvar}'"
+                f"assert ({raw_cur} == snap_{pvar})[_cmask({sh!r}, {st!r}, {off}, {pn})].all(), "
+                f"'Canary corrupt in {pvar}'"
             )
         return "\n".join(lines) + "\n"
 
     if kind == FailureKind.INPUT_MUTATION:
         arg_vars = []
         for i, tc in enumerate(case.tensors):
-            blk, v = _tensor_view_block(i, tc, need_parent=True)
+            blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
             lines.extend(blk)
-            lines.append(f"before_{i} = {v}.contiguous().clone()")
+            raw_b = _raw_view_expr(f"{v}.contiguous().reshape(-1)", tc.dtype)
+            lines.append(f"before_{i} = {raw_b}.clone()")
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
         lines.append("")
@@ -428,10 +545,9 @@ def emit_standalone_reproducer(
         lines.append(f"_ = kernel_fn({args_s}{kw_str})")
         lines.append("if device.type == 'cuda':")
         lines.append("    torch.cuda.synchronize()")
-        for i, v in enumerate(arg_vars):
-            lines.append(
-                f"assert torch.equal({v}.contiguous(), before_{i}), 'Input {v} was mutated'"
-            )
+        for i, (v, tc) in enumerate(zip(arg_vars, case.tensors, strict=True)):
+            raw_a = _raw_view_expr(f"{v}.contiguous().reshape(-1)", tc.dtype)
+            lines.append(f"assert torch.equal({raw_a}, before_{i}), 'Input {v} was mutated'")
         lines.append("print('Immutability check passed (bug did not reproduce)')")
         return "\n".join(lines) + "\n"
 
@@ -439,7 +555,7 @@ def emit_standalone_reproducer(
     arg_vars = []
     ref_vars = []
     for i, tc in enumerate(case.tensors):
-        blk, v = _tensor_view_block(i, tc, need_parent=True)
+        blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
         lines.extend(blk)
         lines.append(f"r{i} = {v}.contiguous().clone()")
         arg_vars.append(v)
@@ -448,29 +564,20 @@ def emit_standalone_reproducer(
     args_s = ", ".join(arg_vars)
     refs_s = ", ".join(ref_vars)
     if case.out_mode == "alias_input_0":
-        lines.append(f"expected = kernel_fn({refs_s}, out=torch.empty_like(r0){kw_str})")
+        out_shape = _resolve_out_shape(spec, failure)
+        lines.append(
+            f"expected = kernel_fn({refs_s}, out=torch.empty({out_shape!r}, "
+            f"dtype=r0.dtype, device=device){kw_str})"
+        )
         lines.append(f"actual = kernel_fn({args_s}, out=x0{kw_str})")
     else:
         lines.append(f"expected = kernel_fn({refs_s}{kw_str})")
         lines.append(f"actual = kernel_fn({args_s}{kw_str})")
 
-    lines.extend(
-        [
-            "if device.type == 'cuda':",
-            "    torch.cuda.synchronize()",
-            "assert actual.shape == expected.shape, 'Shape mismatch'",
-            "assert actual.dtype == expected.dtype, 'Dtype mismatch'",
-            "if actual.is_floating_point():",
-            "    assert torch.isnan(actual).equal(torch.isnan(expected)), 'NaN mask mismatch'",
-            "    assert torch.isinf(actual).equal(torch.isinf(expected)), 'Inf mask mismatch'",
-            "    m = torch.isfinite(actual) & torch.isfinite(expected)",
-            "    assert torch.allclose(",
-            "        actual[m].float(), expected[m].float(), rtol=3e-2, atol=3e-2",
-            "    ), 'Output mismatch'",
-            "else:",
-            "    assert torch.equal(actual.contiguous(), expected.contiguous()), 'Exact mismatch'",
-        ]
-    )
+    rtol, atol = _resolve_tolerances(spec, case.tensors)
+    lines.append("if device.type == 'cuda': torch.cuda.synchronize()")
+    lines.extend(_emit_tuple_check_lines(rtol, atol, kind.value))
+    lines.append("_check(actual, expected)")
     return "\n".join(lines) + "\n"
 
 
@@ -498,8 +605,16 @@ class SubprocessReproResult:
     line_count: int
 
     @property
+    def is_harness_error(self) -> bool:
+        """Return True if stderr indicates a script/codegen bug rather than a kernel violation."""
+        return any(err in self.stderr for err in _HARNESS_BUG_ERRORS)
+
+    @property
     def failed_as_expected(self) -> bool:
-        return self.returncode != 0
+        """True iff reproducer failed via AssertionError/RuntimeError (not harness bug)."""
+        if self.returncode == 0 or self.is_harness_error:
+            return False
+        return "AssertionError" in self.stderr or "RuntimeError" in self.stderr
 
 
 def run_reproducer_subprocess(
@@ -511,7 +626,7 @@ def run_reproducer_subprocess(
 ) -> SubprocessReproResult:
     """Write ``source`` to a temp file and execute it in a fresh Python subprocess."""
     assert_zero_kernelfuzz_imports(source)
-    line_count = len([ln for ln in source.splitlines()])
+    line_count = len(source.splitlines())
 
     env = os.environ.copy()
     paths = [str(p) for p in pythonpath_entries]
