@@ -320,7 +320,10 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
         return type(
             "StubFn",
             (),
-            {"forward": staticmethod(fwd_fn), "apply": staticmethod(lambda *a, **k: a[0])},
+            {
+                "forward": staticmethod(fwd_fn),
+                "apply": staticmethod(lambda *a, **k: fwd_fn(None, *a, **k)),
+            },
         )
 
     # Fake liger_kernel module hierarchy covering all 9 targets.
@@ -339,10 +342,13 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
         lambda ctx, a, b: a
     )
     liger_ops.LigerRopeFunction = _make_autograd_stub(  # type: ignore[attr-defined]
-        lambda ctx, q, k, cos, sin, position_ids=None, unsqueeze_dim=1: (q, k)
+        lambda ctx, q, k, cos, sin, position_ids=None, unsqueeze_dim=1: (
+            q.mul_(cos.unsqueeze(1) + 1.0),
+            k.mul_(sin.unsqueeze(1) + 1.0),
+        )
     )
     liger_ops.LigerCrossEntropyFunction = _make_autograd_stub(  # type: ignore[attr-defined]
-        lambda ctx, _input, target, weight=None, ignore_index=-100: _input
+        lambda ctx, _input, target, weight, ignore_index=-100: _input.sum()
     )
     liger_ops.LigerFusedLinearCrossEntropyFunction = _make_autograd_stub(  # type: ignore[attr-defined]
         lambda ctx, _input, weight, target, bias=None: _input
@@ -401,12 +407,35 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     fla_gla.fused_recurrent_gla = lambda q, k, v, gk=None: (q, None)  # type: ignore[attr-defined]
     fla_ret.chunk_retention = lambda q, k, v: (q, None)  # type: ignore[attr-defined]
     fla_ret.fused_recurrent_retention = lambda q, k, v: (q, None)  # type: ignore[attr-defined]
+    gdr_seen: dict[str, Any] = {}
+
+    def _fake_fused_recurrent_gdr(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor | None = None,
+        gk: torch.Tensor | None = None,
+        gv: torch.Tensor | None = None,
+        beta: torch.Tensor | None = None,
+        use_qk_l2norm_in_kernel: bool = False,
+    ) -> tuple[torch.Tensor, None]:
+        gdr_seen.update(
+            {
+                "g": g,
+                "gk": gk,
+                "gv": gv,
+                "beta": beta,
+                "use_qk_l2norm_in_kernel": use_qk_l2norm_in_kernel,
+            }
+        )
+        assert gk is None and gv is None, "beta must not be bound positionally to gk/gv"
+        assert beta is not None
+        return (q, None)
+
     fla_gdr.chunk_gated_delta_rule = (  # type: ignore[attr-defined]
         lambda q, k, v, g, beta, use_qk_l2norm_in_kernel=False: (q, None)
     )
-    fla_gdr.fused_recurrent_gated_delta_rule = (  # type: ignore[attr-defined]
-        lambda q, k, v, g, beta, use_qk_l2norm_in_kernel=False: (q, None)
-    )
+    fla_gdr.fused_recurrent_gated_delta_rule = _fake_fused_recurrent_gdr  # type: ignore[attr-defined]
     fla_sgla.chunk_simple_gla = lambda q, k, v, g=None: (q, None)  # type: ignore[attr-defined]
     fla_rms.rms_norm = lambda x, weight, bias=None, eps=1e-6: x  # type: ignore[attr-defined]
     fla_ln.layer_norm = lambda x, weight, bias, eps=1e-6: x  # type: ignore[attr-defined]
@@ -434,6 +463,41 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
         t for t in fla_targets if t.name == "fla.ops.gated_delta_rule.chunk_gated_delta_rule"
     )
     assert gdr.spec.static_kwargs.get("use_qk_l2norm_in_kernel") is True
+
+    # 1. Verify fused_recurrent_gated_delta_rule passes beta as keyword (never bound to gk).
+    fr_gdr = next(
+        t
+        for t in fla_targets
+        if t.name == "fla.ops.gated_delta_rule.fused_recurrent_gated_delta_rule"
+    )
+    dummy_q = torch.randn(1, 16, 1, 16)
+    dummy_g = torch.full((1, 16, 1), -1.0)
+    dummy_beta = torch.full((1, 16, 1), 0.5)
+    fr_gdr.fn(dummy_q, dummy_q, dummy_q, dummy_g, dummy_beta, **fr_gdr.spec.static_kwargs)
+    assert gdr_seen["gk"] is None and gdr_seen["gv"] is None
+    assert gdr_seen["g"] is dummy_g
+    assert gdr_seen["beta"] is dummy_beta
+    assert gdr_seen["use_qk_l2norm_in_kernel"] is True
+    assert fr_gdr.spec.target_setup is not None and "beta=beta" in fr_gdr.spec.target_setup
+
+    # 2. Verify LigerCrossEntropyFunction supplies required `weight=None` without TypeError.
+    ce = next(t for t in liger_targets if t.name == "liger_kernel.LigerCrossEntropyFunction")
+    ce_out = ce.fn(torch.randn(4, 16), torch.zeros(4, dtype=torch.int64))
+    assert isinstance(ce_out, torch.Tensor)
+    assert ce.spec.target_setup is not None and "None" in ce.spec.target_setup
+
+    # 3. Verify LigerRopeFunction permits in-place mutation of q, k while fuzzing all contracts.
+    rope = next(t for t in liger_targets if t.name == "liger_kernel.LigerRopeFunction")
+    assert rope.spec.inputs[0].mutates is True and rope.spec.inputs[1].mutates is True
+    assert rope.spec.inputs[0].allow_broadcast is False
+    assert rope.spec.inputs[1].allow_broadcast is False
+    assert rope.spec.inputs[2].mutates is False and rope.spec.inputs[3].mutates is False
+    rope_rep = assert_kernel_contracts(
+        rope.fn,
+        rope.spec,
+        config=FuzzConfig(trials=14, seed=0, device="cpu"),
+    )
+    assert rope_rep.passed
 
     # Verify EVERY discovered liger + fla target emits valid standalone code with real imports!
     for target in [*liger_targets, *fla_targets]:

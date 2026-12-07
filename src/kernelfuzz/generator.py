@@ -247,8 +247,10 @@ def generate_fuzz_case(
 
         alias_of: int | None = None
         alias_mode = "same"
-        if contract == ContractKind.ALIASING and idx > 0:
+        if contract == ContractKind.ALIASING and idx > 0 and not kernel_spec.inplace:
             for prev_idx in range(idx):
+                if t_spec.mutates and kernel_spec.inputs[prev_idx].mutates:
+                    continue
                 prev = tensor_cases[prev_idx]
                 if prev.dtype == dtype_to_name(dt) and prev.shape == t_shape:
                     alias_of = prev_idx

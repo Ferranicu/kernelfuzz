@@ -448,8 +448,20 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                     spec=KernelSpec(
                         name="liger_kernel.LigerRopeFunction",
                         inputs=(
-                            TensorSpec("q", ("B", "H", "T", "D"), dtypes=dtypes),
-                            TensorSpec("k", ("B", "H", "T", "D"), dtypes=dtypes),
+                            TensorSpec(
+                                "q",
+                                ("B", "H", "T", "D"),
+                                dtypes=dtypes,
+                                mutates=True,
+                                allow_broadcast=False,
+                            ),
+                            TensorSpec(
+                                "k",
+                                ("B", "H", "T", "D"),
+                                dtypes=dtypes,
+                                mutates=True,
+                                allow_broadcast=False,
+                            ),
                             TensorSpec("cos", ("B", "T", "D"), dtypes=dtypes),
                             TensorSpec("sin", ("B", "T", "D"), dtypes=dtypes),
                         ),
@@ -476,11 +488,46 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
         mod_name, attr_name, ce_fn = found
         params = _introspect_params(ce_fn)
         if params is None or len(params) >= 2:
+            ce_defaults: dict[str, Any] = {
+                "weight": None,
+                "ignore_index": -100,
+                "lse_square_scale": 0.0,
+                "label_smoothing": 0.0,
+                "reduction": "mean",
+                "softcap": None,
+                "return_z_loss": False,
+            }
+            ce_trailing: list[Any] = []
+            if params is None:
+                ce_trailing.append(None)
+            else:
+                last_needed = 1
+                for idx_p in range(2, len(params)):
+                    p = params[idx_p]
+                    if p.name == "weight" or p.default is inspect.Parameter.empty:
+                        last_needed = idx_p
+                for idx_p in range(2, last_needed + 1):
+                    p = params[idx_p]
+                    if p.name in ce_defaults:
+                        ce_trailing.append(ce_defaults[p.name])
+                    elif p.default is not inspect.Parameter.empty:
+                        ce_trailing.append(p.default)
+                    else:
+                        break
+            ce_trailing_tuple = tuple(ce_trailing)
+            ce_trailing_repr = ", ".join(repr(v) for v in ce_trailing_tuple)
+            ce_call = (
+                f"{attr_name}.apply(logits, target, {ce_trailing_repr})"
+                if ce_trailing_repr
+                else f"{attr_name}.apply(logits, target)"
+            )
             targets.append(
                 AuditTarget(
                     suite="liger",
                     name="liger_kernel.LigerCrossEntropyFunction",
-                    fn=ce_fn.apply,
+                    fn=lambda logits, target, _f=ce_fn, _t=ce_trailing_tuple: _f.apply(
+                        logits, target, *_t
+                    ),
                     spec=KernelSpec(
                         name="liger_kernel.LigerCrossEntropyFunction",
                         inputs=(
@@ -498,6 +545,10 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                             "V": DimSpec("V", 16, 257),
                         },
                         target_import=f"{mod_name}:{attr_name}.apply",
+                        target_setup=(
+                            f"from {mod_name} import {attr_name}\n"
+                            f"kernel_fn = lambda logits, target: {ce_call}"
+                        ),
                         max_extreme_magnitude=20.0,
                     ),
                 )
@@ -802,18 +853,46 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
         pnames = [p.name for p in params] if params else ["q", "k", "v", "g", "beta"]
         g_spec = TensorSpec("g", ("B", "T", "H"), dtypes=dtypes_lp, value_range=(-4.0, -0.1))
         beta_spec = TensorSpec("beta", ("B", "T", "H"), dtypes=dtypes_lp, value_range=(0.01, 0.99))
-        if len(pnames) >= 5 and pnames[3] == "beta" and pnames[4] == "g":
-            tail_specs = (beta_spec, g_spec)
-        else:
-            tail_specs = (g_spec, beta_spec)
         extra_kw: dict[str, Any] = {}
         if "use_qk_l2norm_in_kernel" in pnames:
             extra_kw["use_qk_l2norm_in_kernel"] = True
+
+        # Bind `g` and `beta` by keyword so signatures with optional `gk=None, gv=None`
+        # (e.g. `fused_recurrent_gated_delta_rule(q, k, v, g=None, gk=None, gv=None, beta=None)`)
+        # never bind `beta` positionally to `gk`.
+        if "g" in pnames and "beta" in pnames:
+
+            def _gdr_kw_call(
+                q: torch.Tensor,
+                k: torch.Tensor,
+                v: torch.Tensor,
+                g: torch.Tensor,
+                beta: torch.Tensor,
+                _f: Any = fn_obj,
+                **kw: Any,
+            ) -> Any:
+                return _f(q, k, v, g=g, beta=beta, **kw)
+
+            gdr_fn: Callable[..., Any] = _gdr_kw_call
+            gdr_setup: str | None = (
+                f"from {mod_name} import {attr_name}\n"
+                f"kernel_fn = lambda q, k, v, g, beta, **kw: "
+                f"{attr_name}(q, k, v, g=g, beta=beta, **kw)"
+            )
+            tail_specs = (g_spec, beta_spec)
+        else:
+            gdr_fn = fn_obj
+            gdr_setup = None
+            if len(pnames) >= 5 and pnames[3] == "beta" and pnames[4] == "g":
+                tail_specs = (beta_spec, g_spec)
+            else:
+                tail_specs = (g_spec, beta_spec)
+
         targets.append(
             AuditTarget(
                 suite="fla",
                 name=f"fla.ops.gated_delta_rule.{op_name}",
-                fn=fn_obj,
+                fn=gdr_fn,
                 spec=KernelSpec(
                     name=f"fla.ops.gated_delta_rule.{op_name}",
                     inputs=(
@@ -825,6 +904,7 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
                     dim_specs=dict(seq_dims),
                     static_kwargs=extra_kw,
                     target_import=f"{mod_name}:{attr_name}",
+                    target_setup=gdr_setup,
                     max_extreme_magnitude=4.0,
                 ),
             )
