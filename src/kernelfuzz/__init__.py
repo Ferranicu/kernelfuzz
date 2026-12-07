@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from kernelfuzz.audit import AuditEntry, AuditSummary, run_oss_audit
 from kernelfuzz.canary import (
     CanaryBuffer,
     CanaryViolation,
@@ -24,7 +25,7 @@ from kernelfuzz.graph import (
     run_graph_contract,
 )
 from kernelfuzz.oracle import ComparisonResult, compare_outputs, compare_tensors
-from kernelfuzz.runner import evaluate_case, fuzz_kernel
+from kernelfuzz.runner import assert_kernel_contracts, evaluate_case, fuzz_kernel
 from kernelfuzz.shrinker import ShrinkResult, shrink_failure
 from kernelfuzz.spec import (
     ContractKind,
@@ -44,6 +45,8 @@ from kernelfuzz.sync_trap import HiddenSyncError, SyncTrap, suspend_sync_trap
 
 __all__ = [
     "__version__",
+    "AuditEntry",
+    "AuditSummary",
     "CanaryBuffer",
     "CanaryViolation",
     "ComparisonResult",
@@ -64,6 +67,7 @@ __all__ = [
     "TensorCase",
     "TensorSpec",
     "ValueDist",
+    "assert_kernel_contracts",
     "assert_zero_kernelfuzz_imports",
     "compare_outputs",
     "compare_tensors",
@@ -79,6 +83,7 @@ __all__ = [
     "materialize_case",
     "register_ephemeral_workspace",
     "run_graph_contract",
+    "run_oss_audit",
     "run_reproducer_subprocess",
     "shrink_failure",
     "suspend_sync_trap",

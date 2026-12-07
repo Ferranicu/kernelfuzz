@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -527,3 +528,41 @@ def fuzz_kernel(
         shrink_steps=shrink_steps,
         reproducer_code=repro_code,
     )
+
+
+def assert_kernel_contracts(
+    fn: Callable[..., Any],
+    spec: KernelSpec,
+    *,
+    config: FuzzConfig | None = None,
+    repro_dir: Path | None = None,
+) -> FuzzReport:
+    """Fuzz ``fn`` against all contracts and raise a crisp ``AssertionError`` on violation."""
+    report = fuzz_kernel(fn, spec, config=config)
+    if report.passed:
+        return report
+
+    failure = report.shrunk_failure or report.failures[0]
+    saved_path: Path | None = None
+    if repro_dir is not None and report.reproducer_code is not None:
+        repro_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in spec.name)
+        saved_path = repro_dir / f"repro_{safe_name}.py"
+        saved_path.write_text(report.reproducer_code, encoding="utf-8")
+
+    shapes = [t.shape for t in failure.case.tensors]
+    layouts = [t.layout.value for t in failure.case.tensors]
+    dtypes = [t.dtype for t in failure.case.tensors]
+    lines = [
+        f"kernelfuzz contract violation in `{spec.name}`:",
+        f"  contract : {failure.contract.value}",
+        f"  kind     : {failure.kind.value}",
+        f"  seed     : {failure.case.seed}",
+        f"  shapes   : {shapes} (dtypes={dtypes}, layouts={layouts})",
+        f"  shrunk   : {report.initial_elements} -> {report.shrunk_elements} elements "
+        f"({report.shrink_steps} steps)",
+        f"  message  : {failure.message}",
+    ]
+    if saved_path is not None:
+        lines.append(f"  repro    : {saved_path}")
+    raise AssertionError("\n".join(lines))
