@@ -79,6 +79,32 @@ if _HAS_TRITON:
         vals = tl.load(x_ptr + x_offs, mask=mask, other=0.0)
         tl.store(out_ptr + o_offs, vals * 2.0, mask=mask)
 
+    @triton.autotune(  # type: ignore[untyped-decorator]
+        configs=[
+            triton.Config({"BLOCK": 32}),
+            triton.Config({"BLOCK": 64}),
+        ],
+        key=["n_cols"],
+    )
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _clean_autotuned_scale_kernel(  # type: ignore[no-untyped-def]
+        x_ptr,
+        out_ptr,
+        stride_xm,
+        stride_xn,
+        stride_om,
+        stride_on,
+        n_cols,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, BLOCK)
+        mask = cols < n_cols
+        x_offs = row * stride_xm + cols * stride_xn
+        o_offs = row * stride_om + cols * stride_on
+        vals = tl.load(x_ptr + x_offs, mask=mask, other=0.0)
+        tl.store(out_ptr + o_offs, vals * 2.0, mask=mask)
+
 
 def _require_cuda_and_triton() -> Any:
     if not torch.cuda.is_available():
@@ -276,5 +302,44 @@ def test_gpu_triton_clean_kernel_zero_false_positives() -> None:
         clean_triton_op,
         spec,
         config=FuzzConfig(trials=30, seed=7, device="cuda"),
+    )
+    assert report.passed
+
+
+@pytest.mark.gpu
+def test_gpu_triton_autotune_cold_launch_no_false_sync_trap() -> None:
+    """Real @triton.autotune kernel warmed up before SyncTrap causes zero false hidden_host_sync."""
+    _require_cuda_and_triton()
+
+    def autotuned_triton_op(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        if x.numel() == 0:
+            return out
+        rows, cols = x.shape
+        _clean_autotuned_scale_kernel[(rows,)](
+            x,
+            out,
+            x.stride(0),
+            x.stride(1),
+            out.stride(0),
+            out.stride(1),
+            cols,
+        )
+        return out
+
+    spec = KernelSpec(
+        name="gpu_triton_autotuned_scale",
+        inputs=(TensorSpec("x", ("M", "N"), dtypes=(torch.float32, torch.float16)),),
+        dim_specs={"M": DimSpec("M", 1, 17), "N": DimSpec("N", 1, 33)},
+    )
+    report = assert_kernel_contracts(
+        autotuned_triton_op,
+        spec,
+        config=FuzzConfig(
+            trials=10,
+            seed=11,
+            device="cuda",
+            contracts=(ContractKind.SYNC_TRAP,),
+        ),
     )
     assert report.passed

@@ -377,3 +377,95 @@ def test_dynamic_range_codegen_matches_generator() -> None:
     expected = generate_logical_tensor(tc, torch.device("cpu"))
     assert float(expected.reshape(-1)[0].item()) == 1000.0
     assert abs(float(expected.reshape(-1)[-1].item()) - (-990.0)) < 1e-3
+
+
+def test_sync_trap_warms_up_cold_autotuner_without_false_positive() -> None:
+    """Cold @triton.autotune (sync on first launch per shape/dtype/stride) must pass SyncTrap."""
+    autotune_cache: set[tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]] = set()
+
+    def simulated_autotuned_op(x: torch.Tensor) -> torch.Tensor:
+        key = (tuple(x.shape), x.dtype, tuple(x.stride()))
+        if key not in autotune_cache:
+            # Simulates triton.testing.do_bench -> synchronize() on cold autotune launch.
+            if x.numel() > 0:
+                _ = x.sum().item()
+            autotune_cache.add(key)
+        return x * 2.0
+
+    spec = KernelSpec(
+        name="simulated_autotuned_op",
+        inputs=(TensorSpec("x", ("M", "N"), dtypes=(torch.float32, torch.float16)),),
+        dim_specs={"M": DimSpec("M", 1, 17), "N": DimSpec("N", 1, 17)},
+    )
+    rep = fuzz_kernel(
+        simulated_autotuned_op,
+        spec,
+        config=FuzzConfig(trials=12, seed=0, contracts=(ContractKind.SYNC_TRAP,)),
+    )
+    assert rep.passed, f"Cold autotuner triggered false SyncTrap failure: {rep.failures}"
+    assert len(autotune_cache) >= 1
+
+    # Also confirm in-place cold-autotuned op warms up on a separate copy without corrupting input.
+    inplace_cache: set[tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]] = set()
+
+    def simulated_inplace_autotuned_op(x: torch.Tensor) -> torch.Tensor:
+        key = (tuple(x.shape), x.dtype, tuple(x.stride()))
+        if key not in inplace_cache:
+            if x.numel() > 0:
+                _ = x.sum().item()
+            inplace_cache.add(key)
+        x.mul_(2.0)
+        return x
+
+    inplace_spec = KernelSpec(
+        name="simulated_inplace_autotuned_op",
+        inputs=(
+            TensorSpec(
+                "x",
+                ("M", "N"),
+                dtypes=(torch.float32,),
+                mutates=True,
+                allow_broadcast=False,
+            ),
+        ),
+        dim_specs={"M": DimSpec("M", 1, 9), "N": DimSpec("N", 1, 9)},
+        inplace=True,
+    )
+    rep_inplace = fuzz_kernel(
+        simulated_inplace_autotuned_op,
+        inplace_spec,
+        config=FuzzConfig(trials=8, seed=1, contracts=(ContractKind.SYNC_TRAP,)),
+    )
+    assert rep_inplace.passed
+
+
+def test_hidden_sync_reproducer_includes_warmup_and_kills_persistent_sync() -> None:
+    from tests.mutants.cpu_mutants import mutant_hidden_host_sync
+
+    spec = KernelSpec(
+        name="mutant_hidden_host_sync",
+        inputs=(TensorSpec("x", ("M", "N"), dtypes=(torch.float32,)),),
+        dim_specs={"M": DimSpec("M", 2, 17), "N": DimSpec("N", 2, 17)},
+        target_import="tests.mutants.cpu_mutants:mutant_hidden_host_sync",
+    )
+    rep = fuzz_kernel(
+        mutant_hidden_host_sync,
+        spec,
+        config=FuzzConfig(trials=10, seed=0, contracts=(ContractKind.SYNC_TRAP,)),
+    )
+    assert not rep.passed
+    assert rep.shrunk_failure is not None
+    assert rep.shrunk_failure.kind == FailureKind.HIDDEN_HOST_SYNC
+    assert rep.reproducer_code is not None
+
+    code = rep.reproducer_code
+    assert_zero_kernelfuzz_imports(code)
+    trap_pos = code.index("def _trap(op):")
+    first_call = code.index("kernel_fn(")
+    last_call = code.rindex("kernel_fn(")
+    assert first_call < trap_pos < last_call, (
+        f"Expected 1 warmup kernel_fn() call before _trap and 1 trapped call after:\n{code}"
+    )
+    res = run_reproducer_subprocess(code, cwd=REPO_ROOT)
+    assert res.failed_as_expected, f"stderr:\n{res.stderr}\ncode:\n{code}"
+    assert "Hidden host sync" in res.stderr

@@ -365,13 +365,29 @@ def emit_standalone_reproducer(
 
     if kind == FailureKind.HIDDEN_HOST_SYNC:
         arg_vars: list[str] = []
+        parent_vars: list[str] = []
         for i, tc in enumerate(case.tensors):
             blk, v = _tensor_view_block(i, tc, need_parent=True, compact=compact)
             lines.extend(blk)
             arg_vars.append(v)
+            if tc.alias_of is None:
+                parent_vars.append(f"p{i}")
         args_s = ", ".join(arg_vars)
+        if parent_vars and len(parent_vars) == len(arg_vars):
+            p_tup = (
+                f"({parent_vars[0]},)" if len(parent_vars) == 1 else f"({', '.join(parent_vars)})"
+            )
+            x_tup = f"({arg_vars[0]},)" if len(arg_vars) == 1 else f"({args_s})"
+            warmup_line = (
+                f"_ = kernel_fn(*(torch.as_strided(p.clone(), x.shape, x.stride(), "
+                f"x.storage_offset()) for p, x in zip({p_tup}, {x_tup})){kw_str})"
+            )
+        else:
+            warmup_line = f"_ = kernel_fn({args_s}{kw_str})"
         lines.extend(
             [
+                warmup_line,
+                "if device.type == 'cuda': torch.cuda.synchronize()",
                 "def _trap(op):",
                 "    def _raise(*_a, **_k):",
                 '        raise RuntimeError(f"Hidden host sync via {op}")',

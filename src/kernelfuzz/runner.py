@@ -169,6 +169,25 @@ def evaluate_case(
     kwargs = _resolve_call_kwargs(spec, case, mat.reference_tensors)
 
     if case.contract == ContractKind.SYNC_TRAP:
+        # Warm up JIT and Triton @triton.autotune caches with identical shapes/dtypes/strides
+        # before activating SyncTrap so cold autotuning (do_bench -> synchronize) is never
+        # misreported as a runtime hidden host sync.
+        warmup_mat = materialize_case(case, kernel_spec=spec)
+        warmup_kwargs = _resolve_call_kwargs(spec, case, warmup_mat.reference_tensors)
+        warmup_mat.assert_all_view_invariants()
+        try:
+            _ = fn(*warmup_mat.adversarial_tensors, **warmup_kwargs)
+            if torch.device(case.device).type == "cuda" and torch.cuda.is_available():
+                torch.cuda.synchronize(torch.device(case.device))
+        except Exception as exc:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.SYNC_TRAP,
+                kind=FailureKind.RUNTIME_EXCEPTION,
+                message=f"Kernel warmup raised {type(exc).__name__}: {exc}",
+                case=case,
+            )
+
         # Preserve adversarial views (e.g. SLICE_OFFSET) so view-dependent syncs are caught!
         mat.assert_all_view_invariants()
         try:
