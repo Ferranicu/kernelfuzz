@@ -292,3 +292,91 @@ class FuzzReport:
     @property
     def passed(self) -> bool:
         return len(self.failures) == 0
+
+
+def tensor_case_to_dict(tc: TensorCase) -> dict[str, Any]:
+    """Serialize a ``TensorCase`` into a JSON-compatible dictionary."""
+    return {
+        "name": tc.name,
+        "shape": list(tc.shape),
+        "dtype": tc.dtype,
+        "layout": tc.layout.value,
+        "distribution": tc.distribution.value,
+        "data_seed": tc.data_seed,
+        "offset": tc.offset,
+        "row_pad": tc.row_pad,
+        "step": tc.step,
+        "head_canary": tc.head_canary,
+        "tail_canary": tc.tail_canary,
+        "transpose_dims": list(tc.transpose_dims) if tc.transpose_dims is not None else None,
+        "broadcast_dims": list(tc.broadcast_dims),
+        "alias_of": tc.alias_of,
+        "alias_mode": tc.alias_mode,
+        "value_range": list(tc.value_range) if tc.value_range is not None else None,
+        "max_extreme_magnitude": tc.max_extreme_magnitude,
+    }
+
+
+def tensor_case_from_dict(data: dict[str, Any]) -> TensorCase:
+    """Deserialize a ``TensorCase`` from a dictionary produced by ``tensor_case_to_dict``."""
+    raw_td = data.get("transpose_dims")
+    transpose_dims = (int(raw_td[0]), int(raw_td[1])) if raw_td is not None else None
+    raw_vr = data.get("value_range")
+    value_range = (float(raw_vr[0]), float(raw_vr[1])) if raw_vr is not None else None
+    raw_mag = data.get("max_extreme_magnitude")
+    max_extreme_magnitude = float(raw_mag) if raw_mag is not None else None
+    raw_alias = data.get("alias_of")
+    alias_of = int(raw_alias) if raw_alias is not None else None
+    return TensorCase(
+        name=str(data["name"]),
+        shape=tuple(int(d) for d in data["shape"]),
+        dtype=str(data["dtype"]),
+        layout=LayoutKind(str(data["layout"])),
+        distribution=ValueDist(str(data["distribution"])),
+        data_seed=int(data["data_seed"]),
+        offset=int(data.get("offset", 0)),
+        row_pad=int(data.get("row_pad", 0)),
+        step=int(data.get("step", 1)),
+        head_canary=int(data.get("head_canary", 16)),
+        tail_canary=int(data.get("tail_canary", 16)),
+        transpose_dims=transpose_dims,
+        broadcast_dims=tuple(int(d) for d in data.get("broadcast_dims", ())),
+        alias_of=alias_of,
+        alias_mode=str(data.get("alias_mode", "same")),
+        value_range=value_range,
+        max_extreme_magnitude=max_extreme_magnitude,
+    )
+
+
+def fuzz_case_to_dict(case: FuzzCase) -> dict[str, Any]:
+    """Serialize a ``FuzzCase`` into a JSON-compatible dictionary."""
+    return {
+        "seed": case.seed,
+        "contract": case.contract.value,
+        "tensors": [tensor_case_to_dict(tc) for tc in case.tensors],
+        "dim_values": [[k, v] for k, v in case.dim_values],
+        "extra_kwargs": [[k, v] for k, v in case.extra_kwargs],
+        "out_mode": case.out_mode,
+        "out_head_canary": case.out_head_canary,
+        "out_tail_canary": case.out_tail_canary,
+        "out_row_pad": case.out_row_pad,
+        "device": case.device,
+    }
+
+
+def fuzz_case_from_dict(data: dict[str, Any]) -> FuzzCase:
+    """Deserialize a ``FuzzCase`` from a dictionary produced by ``fuzz_case_to_dict``."""
+    raw_out_mode = data.get("out_mode")
+    out_mode = str(raw_out_mode) if raw_out_mode is not None else None
+    return FuzzCase(
+        seed=int(data["seed"]),
+        contract=ContractKind(str(data["contract"])),
+        tensors=tuple(tensor_case_from_dict(item) for item in data["tensors"]),
+        dim_values=tuple((str(k), int(v)) for k, v in data.get("dim_values", ())),
+        extra_kwargs=tuple((str(k), v) for k, v in data.get("extra_kwargs", ())),
+        out_mode=out_mode,
+        out_head_canary=int(data.get("out_head_canary", 16)),
+        out_tail_canary=int(data.get("out_tail_canary", 16)),
+        out_row_pad=int(data.get("out_row_pad", 0)),
+        device=str(data.get("device", "cpu")),
+    )

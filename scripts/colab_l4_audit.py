@@ -4,8 +4,10 @@ Usage on Google Colab L4 (after `pip install --no-deps -e .`):
     python scripts/colab_l4_audit.py --out-dir audit_out
 
 Preserves Colab's preinstalled CUDA/PyTorch/Triton stack, runs `pytest -m gpu`,
-audits installed OSS ops (`torch.nn.functional`, `liger_kernel`, `fla`), saves
-all shrunk standalone reproducers, and writes `audit_out/audit_report.md`.
+audits installed OSS ops (`torch.nn.functional`, `liger_kernel`, `fla`) in
+isolated subprocesses (persisting active trials before sticky CUDA crashes for
+`CUDA_LAUNCH_BLOCKING=1` reproducer recovery), saves all standalone reproducers,
+and writes `audit_out/audit_report.md`.
 """
 
 from __future__ import annotations
@@ -88,6 +90,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(render_markdown_report(summary), flush=True)
     print(f"Report written to: {summary.report_path}", flush=True)
+    saved_repros = [e for e in summary.entries if e.repro_path is not None]
+    if saved_repros:
+        print("Saved reproducers:", flush=True)
+        for e in saved_repros:
+            status_tag = (
+                "verified"
+                if e.repro_verified is True
+                else ("unverified" if e.repro_verified is False else "saved")
+            )
+            print(f"  - {e.name}: {e.repro_path} ({status_tag})", flush=True)
 
     if gpu_exit != 0 or summary.failed_count > 0:
         return 1

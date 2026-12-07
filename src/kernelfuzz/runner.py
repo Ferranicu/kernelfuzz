@@ -580,6 +580,8 @@ def fuzz_kernel(
     fn: Callable[..., Any],
     spec: KernelSpec,
     config: FuzzConfig | None = None,
+    *,
+    on_trial_start: Callable[[int, FuzzCase], None] | None = None,
 ) -> FuzzReport:
     """Fuzz ``fn`` across all configured contracts, shrink failures, and emit a reproducer."""
     cfg = config or FuzzConfig()
@@ -589,6 +591,8 @@ def fuzz_kernel(
     trials_run = 0
     for case in schedule:
         trials_run += 1
+        if on_trial_start is not None:
+            on_trial_start(trials_run, case)
         failure = evaluate_case(fn, spec, case)
         if failure is not None:
             failures.append(failure)

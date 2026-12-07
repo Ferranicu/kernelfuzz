@@ -225,8 +225,9 @@ def test_audit_subprocess_isolation_sticky_cuda_retry_and_progress(
         repro_dir: Path | None,
         timeout: float,
         blocking_cuda: bool = False,
+        active_trial_json: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        _ = (suite, device, trials, seed, repro_dir, timeout)
+        _ = (suite, device, trials, seed, repro_dir, timeout, active_trial_json)
         calls.append((target_name, blocking_cuda))
         if target_name == "fake.sticky_fault_op":
             payload = {
@@ -513,3 +514,188 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
         code = emit_standalone_reproducer(target.spec, fake_fail, fn=target.fn)
         assert "your_module" not in code, f"{target.name} emitted placeholder import:\n{code}"
         assert_zero_kernelfuzz_imports(code)
+
+
+def test_fuzz_case_json_round_trip() -> None:
+    import json
+
+    from kernelfuzz import ContractKind, DimSpec, KernelSpec, TensorSpec, generate_fuzz_case
+    from kernelfuzz.spec import fuzz_case_from_dict, fuzz_case_to_dict
+
+    spec = KernelSpec(
+        name="round_trip_op",
+        inputs=(
+            TensorSpec("x", ("M", "N"), dtypes=(torch.float16,), value_range=(-1.0, 1.0)),
+            TensorSpec("y", ("M", "N"), dtypes=(torch.float16,)),
+        ),
+        dim_specs={"M": DimSpec("M", 2, 17), "N": DimSpec("N", 2, 17)},
+        static_kwargs={"scale": 0.5, "causal": True},
+        supports_out=True,
+        max_extreme_magnitude=12.0,
+    )
+    for idx, contract in enumerate(
+        (ContractKind.STRIDE_VIEW, ContractKind.CANARY_WRITE, ContractKind.ALIASING)
+    ):
+        case = generate_fuzz_case(spec, contract, seed=100 + idx, device="cuda")
+        encoded = json.dumps(fuzz_case_to_dict(case))
+        decoded = fuzz_case_from_dict(json.loads(encoded))
+        assert decoded == case
+
+
+def test_sticky_cuda_hard_crash_recovers_reproducer_and_shape_stride_in_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.nn.functional as F
+
+    from kernelfuzz import (
+        ContractKind,
+        DimSpec,
+        FuzzCase,
+        KernelSpec,
+        LayoutKind,
+        TensorSpec,
+        ValueDist,
+        assert_zero_kernelfuzz_imports,
+    )
+    from kernelfuzz.audit import (
+        AuditTarget,
+        _format_case_geometry,
+        _load_active_trial_json,
+        _worker_main,
+        _write_active_trial_json,
+        run_oss_audit,
+    )
+    from kernelfuzz.spec import TensorCase
+
+    crashing_target = AuditTarget(
+        suite="torch",
+        name="fake.illegal_addr_op",
+        fn=F.silu,
+        spec=KernelSpec(
+            name="fake.illegal_addr_op",
+            inputs=(TensorSpec("x", ("M", "N"), dtypes=(torch.float16,)),),
+            dim_specs={"M": DimSpec("M", 2, 17), "N": DimSpec("N", 2, 17)},
+            target_import="torch.nn.functional:silu",
+        ),
+    )
+    crashing_case = FuzzCase(
+        seed=777,
+        contract=ContractKind.STRIDE_VIEW,
+        tensors=(
+            TensorCase(
+                name="x",
+                shape=(3, 5),
+                dtype="float16",
+                layout=LayoutKind.STRIDED_GAP,
+                distribution=ValueDist.NORMAL,
+                data_seed=99,
+                offset=3,
+                row_pad=4,
+                head_canary=16,
+                tail_canary=16,
+            ),
+        ),
+        dim_values=(("M", 3), ("N", 5)),
+        device="cpu",
+    )
+    monkeypatch.setattr(
+        "kernelfuzz.audit.discover_audit_targets",
+        lambda suites, device: ([crashing_target], []),
+    )
+
+    seen_calls: list[tuple[bool, bool]] = []
+
+    def fake_invoke_crash(
+        *,
+        suite: str,
+        target_name: str,
+        device: str,
+        trials: int,
+        seed: int,
+        result_json: Path,
+        repro_dir: Path | None,
+        timeout: float,
+        blocking_cuda: bool = False,
+        active_trial_json: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (suite, target_name, device, trials, seed, result_json, repro_dir, timeout)
+        seen_calls.append((blocking_cuda, active_trial_json is not None))
+        assert active_trial_json is not None
+        if not blocking_cuda:
+            # First run hits async CUDA_ERROR_ILLEGAL_ADDRESS (700) without writing result.json.
+            _write_active_trial_json(active_trial_json, 2, crashing_case)
+            return subprocess.CompletedProcess(
+                args=[],
+                returncode=1,
+                stdout="",
+                stderr="CUDA error: an illegal memory access was encountered (700)",
+            )
+        # Blocking retry persists exact trial 4 right before hard segfault (-11); no result.json!
+        _write_active_trial_json(active_trial_json, 4, crashing_case)
+        return subprocess.CompletedProcess(
+            args=[],
+            returncode=-11,
+            stdout="",
+            stderr="CUDA_ERROR_ILLEGAL_ADDRESS (700): Segmentation fault",
+        )
+
+    monkeypatch.setattr("kernelfuzz.audit._invoke_worker_subprocess", fake_invoke_crash)
+
+    summary = run_oss_audit(
+        suites=("torch",),
+        device="cpu",
+        trials=10,
+        seed=0,
+        out_dir=tmp_path,
+        isolate_subprocesses=True,
+    )
+    assert seen_calls == [(False, True), (True, True)]
+    assert summary.failed_count == 1
+    entry = summary.entries[0]
+    assert entry.sticky_cuda_fault is True
+    assert entry.trials_run == 4
+    assert entry.repro_path is not None and entry.repro_path.exists()
+    repro_text = entry.repro_path.read_text(encoding="utf-8")
+    assert_zero_kernelfuzz_imports(repro_text)
+    assert "torch.as_strided" in repro_text
+    assert "(3, 5)" in repro_text
+    assert "(9, 1)" in repro_text  # shape=(3, 5), row_pad=4 => stride=(9, 1)
+
+    assert summary.report_path is not None
+    report_md = summary.report_path.read_text(encoding="utf-8")
+    expected_geom = _format_case_geometry(crashing_case)
+    assert "shapes=[(3, 5)]" in expected_geom
+    assert "strides=[(9, 1)]" in expected_geom
+    assert "shapes=[(3, 5)]" in report_md
+    assert "strides=[(9, 1)]" in report_md
+    assert "[CUDA_LAUNCH_BLOCKING=1]" in report_md
+    assert entry.repro_path.name in report_md
+
+    # Also verify real `_worker_main` writes active_trial_json on every trial before execution.
+    monkeypatch.undo()
+    worker_res = tmp_path / "worker_res.json"
+    worker_active = tmp_path / "worker_active.json"
+    rc = _worker_main(
+        [
+            "--suite",
+            "torch",
+            "--target",
+            "torch.nn.functional.silu",
+            "--device",
+            "cpu",
+            "--trials",
+            "4",
+            "--seed",
+            "0",
+            "--result-json",
+            str(worker_res),
+            "--active-trial-json",
+            str(worker_active),
+        ]
+    )
+    assert rc == 0
+    loaded_active = _load_active_trial_json(worker_active)
+    assert loaded_active is not None
+    assert loaded_active[0] >= 4
+    assert loaded_active[1].device == "cpu"

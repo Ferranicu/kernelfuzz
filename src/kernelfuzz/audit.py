@@ -25,9 +25,25 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from kernelfuzz.codegen import assert_zero_kernelfuzz_imports, run_reproducer_subprocess
+from kernelfuzz.canary import _compute_layout_geometry
+from kernelfuzz.codegen import (
+    assert_zero_kernelfuzz_imports,
+    emit_standalone_reproducer,
+    run_reproducer_subprocess,
+)
 from kernelfuzz.runner import fuzz_kernel, is_sticky_cuda_fault
-from kernelfuzz.spec import DimSpec, FuzzConfig, FuzzReport, KernelSpec, TensorSpec
+from kernelfuzz.spec import (
+    DimSpec,
+    FailureKind,
+    FailureRecord,
+    FuzzCase,
+    FuzzConfig,
+    FuzzReport,
+    KernelSpec,
+    TensorSpec,
+    fuzz_case_from_dict,
+    fuzz_case_to_dict,
+)
 
 
 @dataclass(frozen=True)
@@ -1062,8 +1078,10 @@ def render_markdown_report(summary: AuditSummary) -> str:
                 f"`{f.kind.value}` ({e.report.initial_elements} -> "
                 f"{e.report.shrunk_elements} elems): {f.message[:120]}"
             )
+        safe_detail = detail.replace("|", "\\|")
         lines.append(
-            f"| `{e.suite}` | `{e.name}` | **{e.status}** | {trials} | {detail} | {repro_col} |"
+            f"| `{e.suite}` | `{e.name}` | **{e.status}** | {trials} | "
+            f"{safe_detail} | {repro_col} |"
         )
 
     if summary.skipped_suites:
@@ -1112,6 +1130,89 @@ def _safe_repro_filename(name: str) -> str:
     return f"repro_{safe}.py"
 
 
+def _describe_case_geometry(case: FuzzCase) -> list[dict[str, Any]]:
+    """Compute exact materialized shape, strides, offset, dtype, and layout for each tensor."""
+    geoms: list[dict[str, Any]] = []
+    for tc in case.tensors:
+        strides: tuple[int, ...]
+        if tc.alias_of is not None and 0 <= tc.alias_of < len(geoms):
+            base = geoms[tc.alias_of]
+            base_strides = tuple(int(s) for s in base["strides"])
+            if tc.alias_mode == "transpose" and len(base_strides) == 2:
+                strides = (base_strides[1], base_strides[0])
+            else:
+                strides = base_strides
+            offset = int(base["storage_offset"])
+        else:
+            strides, offset, _ = _compute_layout_geometry(
+                tc.shape,
+                tc.layout,
+                offset=tc.offset,
+                row_pad=tc.row_pad,
+                step=tc.step,
+                head_canary=tc.head_canary,
+                tail_canary=tc.tail_canary,
+                transpose_dims=tc.transpose_dims,
+                broadcast_dims=tc.broadcast_dims,
+            )
+        geoms.append(
+            {
+                "name": tc.name,
+                "shape": list(tc.shape),
+                "strides": list(strides),
+                "storage_offset": offset,
+                "dtype": tc.dtype,
+                "layout": tc.layout.value,
+            }
+        )
+    return geoms
+
+
+def _format_case_geometry(case: FuzzCase) -> str:
+    """Format exact failing shapes, strides, dtypes, and layouts for ``audit_report.md``."""
+    geoms = _describe_case_geometry(case)
+    shapes = [tuple(g["shape"]) for g in geoms]
+    strides = [tuple(g["strides"]) for g in geoms]
+    dtypes = [str(g["dtype"]) for g in geoms]
+    layouts = [str(g["layout"]) for g in geoms]
+    return (
+        f"contract={case.contract.value}, shapes={shapes}, strides={strides}, "
+        f"dtypes={dtypes}, layouts={layouts}"
+    )
+
+
+def _write_active_trial_json(path: Path, trial_num: int, case: FuzzCase) -> None:
+    """Atomically persist and fsync the active trial spec before kernel execution."""
+    payload = {
+        "trial": trial_num,
+        "case": fuzz_case_to_dict(case),
+        "geometry": _describe_case_geometry(case),
+    }
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def _load_active_trial_json(path: Path) -> tuple[int, FuzzCase] | None:
+    """Load a persisted active trial spec after a hard worker crash or sticky CUDA fault."""
+    if not path.exists():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return None
+        raw_case = loaded.get("case")
+        if not isinstance(raw_case, dict):
+            return None
+        trial_num = int(loaded.get("trial", 0))
+        return trial_num, fuzz_case_from_dict(raw_case)
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return None
+
+
 def _audit_target_in_process(
     target: AuditTarget,
     *,
@@ -1147,9 +1248,10 @@ def _audit_target_in_process(
         )
         repro_verified = sub.failed_as_expected
 
+    geom_suffix = f"; {_format_case_geometry(primary.case)}" if sticky else ""
     detail = (
         f"`{primary.kind.value}` ({report.initial_elements} -> "
-        f"{report.shrunk_elements} elems): {primary.message[:120]}"
+        f"{report.shrunk_elements} elems{geom_suffix}): {primary.message[:120]}"
     )
     return AuditEntry(
         suite=target.suite,
@@ -1175,6 +1277,7 @@ def _invoke_worker_subprocess(
     repro_dir: Path | None,
     timeout: float,
     blocking_cuda: bool = False,
+    active_trial_json: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one audit target inside a clean child Python subprocess."""
     cmd = [
@@ -1196,6 +1299,8 @@ def _invoke_worker_subprocess(
     ]
     if repro_dir is not None:
         cmd.extend(["--repro-dir", str(repro_dir)])
+    if active_trial_json is not None:
+        cmd.extend(["--active-trial-json", str(active_trial_json)])
 
     env = os.environ.copy()
     src_dir = str(Path(__file__).resolve().parent.parent)
@@ -1226,9 +1331,12 @@ def _audit_target_isolated(
 ) -> AuditEntry:
     """Audit a single target in an isolated child process with sticky-CUDA retry."""
 
-    def _run_once(blocking_cuda: bool) -> tuple[dict[str, Any] | None, int, str]:
+    def _run_once(
+        blocking_cuda: bool,
+    ) -> tuple[dict[str, Any] | None, tuple[int, FuzzCase] | None, int, str]:
         with tempfile.TemporaryDirectory(prefix="kernelfuzz_audit_") as tmpdir:
             res_json = Path(tmpdir) / "result.json"
+            active_json = Path(tmpdir) / "active_trial.json"
             try:
                 proc = _invoke_worker_subprocess(
                     suite=target.suite,
@@ -1240,9 +1348,11 @@ def _audit_target_isolated(
                     repro_dir=out_dir,
                     timeout=timeout,
                     blocking_cuda=blocking_cuda,
+                    active_trial_json=active_json,
                 )
             except subprocess.TimeoutExpired:
-                return None, -1, f"Timed out after {timeout:.0f}s"
+                active = _load_active_trial_json(active_json)
+                return None, active, -1, f"Timed out after {timeout:.0f}s"
 
             payload: dict[str, Any] | None = None
             if res_json.exists():
@@ -1252,10 +1362,11 @@ def _audit_target_isolated(
                         payload = loaded
                 except json.JSONDecodeError:
                     payload = None
+            active = _load_active_trial_json(active_json)
             combined = (proc.stderr or "") + ("\n" + proc.stdout if proc.stdout else "")
-            return payload, proc.returncode, combined.strip()
+            return payload, active, proc.returncode, combined.strip()
 
-    payload, rc, output = _run_once(blocking_cuda=False)
+    payload, active_trial, rc, output = _run_once(blocking_cuda=False)
     sticky = bool(payload.get("sticky_cuda_fault")) if payload is not None else False
     if not sticky:
         sticky = is_sticky_cuda_fault(output, rc)
@@ -1267,13 +1378,48 @@ def _audit_target_isolated(
             flush=True,
         )
         retried_blocking = True
-        payload2, rc2, output2 = _run_once(blocking_cuda=True)
-        if payload2 is not None or output2:
-            payload, rc, output = payload2, rc2, output2
+        payload2, active_trial2, rc2, output2 = _run_once(blocking_cuda=True)
+        if payload2 is not None or active_trial2 is not None or output2:
+            payload, active_trial, rc, output = payload2, active_trial2, rc2, output2
 
     if payload is None:
-        tail = " | ".join(output.splitlines()[-3:]) if output else f"exit code {rc}"
-        prefix = "CUDA_LAUNCH_BLOCKING=1 crash" if retried_blocking else "Subprocess crash"
+        tail = "; ".join(output.splitlines()[-3:]) if output else f"exit code {rc}"
+        prefix = "[CUDA_LAUNCH_BLOCKING=1] crash" if retried_blocking else "Subprocess crash"
+        if active_trial is not None:
+            trial_num, crashed_case = active_trial
+            geom_summary = _format_case_geometry(crashed_case)
+            synthetic_failure = FailureRecord(
+                kernel_name=target.name,
+                contract=crashed_case.contract,
+                kind=FailureKind.RUNTIME_EXCEPTION,
+                message=f"{prefix} (exit={rc}): {tail[:160]}",
+                case=crashed_case,
+            )
+            repro_code = emit_standalone_reproducer(target.spec, synthetic_failure, fn=target.fn)
+            assert_zero_kernelfuzz_imports(repro_code)
+            crash_repro_path: Path | None = None
+            crash_repro_verified: bool | None = None
+            if out_dir is not None:
+                crash_repro_path = out_dir / _safe_repro_filename(target.name)
+                crash_repro_path.write_text(repro_code, encoding="utf-8")
+                sub = run_reproducer_subprocess(
+                    repro_code,
+                    cwd=Path.cwd(),
+                    extra_env={"CUDA_LAUNCH_BLOCKING": "1"}
+                    if (sticky or retried_blocking)
+                    else None,
+                )
+                crash_repro_verified = sub.failed_as_expected
+            return AuditEntry(
+                suite=target.suite,
+                name=target.name,
+                status="FAIL",
+                repro_path=crash_repro_path,
+                repro_verified=crash_repro_verified,
+                reason=f"{prefix} (exit={rc}, trial={trial_num}; {geom_summary}): {tail[:120]}",
+                trials_run=trial_num,
+                sticky_cuda_fault=sticky,
+            )
         return AuditEntry(
             suite=target.suite,
             name=target.name,
@@ -1379,6 +1525,7 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--result-json", required=True)
     parser.add_argument("--repro-dir", default=None)
+    parser.add_argument("--active-trial-json", default=None)
     args = parser.parse_args(argv)
 
     targets, _ = discover_audit_targets((args.suite,), args.device)
@@ -1394,8 +1541,17 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
         result_path.write_text(json.dumps(payload), encoding="utf-8")
         return 2
 
+    active_trial_path = Path(args.active_trial_json) if args.active_trial_json is not None else None
+    on_trial_start: Callable[[int, FuzzCase], None] | None = None
+    if active_trial_path is not None:
+
+        def _persist_trial(trial_num: int, case: FuzzCase) -> None:
+            _write_active_trial_json(active_trial_path, trial_num, case)
+
+        on_trial_start = _persist_trial
+
     cfg = FuzzConfig(trials=args.trials, seed=args.seed, device=args.device)
-    report = fuzz_kernel(matched.fn, matched.spec, config=cfg)
+    report = fuzz_kernel(matched.fn, matched.spec, config=cfg, on_trial_start=on_trial_start)
 
     if report.passed:
         payload = {
@@ -1418,9 +1574,10 @@ def _worker_main(argv: Sequence[str] | None = None) -> int:
         repro_path.write_text(report.reproducer_code, encoding="utf-8")
         repro_path_str = str(repro_path)
 
+    geom_suffix = f"; {_format_case_geometry(primary.case)}" if sticky else ""
     detail = (
         f"`{primary.kind.value}` ({report.initial_elements} -> "
-        f"{report.shrunk_elements} elems): {primary.message[:120]}"
+        f"{report.shrunk_elements} elems{geom_suffix}): {primary.message[:120]}"
     )
     payload = {
         "status": "FAIL",
