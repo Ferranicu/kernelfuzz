@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.metadata
+import inspect
 import json
 import os
 import platform
@@ -224,24 +225,84 @@ def _torch_functional_targets(device: str) -> list[AuditTarget]:
     ]
 
 
+def _try_import(mod_name: str) -> Any | None:
+    try:
+        return importlib.import_module(mod_name)
+    except Exception:
+        return None
+
+
+def _resolve_attr(
+    candidates: Sequence[tuple[str, str]],
+) -> tuple[str, str, Any] | None:
+    """Resolve the first existing ``(module_name, attr_name, obj)`` from ``candidates``."""
+    for mod_name, attr_name in candidates:
+        mod = _try_import(mod_name)
+        if mod is None:
+            continue
+        obj = getattr(mod, attr_name, None)
+        if obj is not None:
+            return mod_name, attr_name, obj
+    return None
+
+
+def _introspect_params(obj: Any) -> list[inspect.Parameter] | None:
+    """Safely inspect callable or ``autograd.Function.forward`` parameters (excluding ctx/self)."""
+    target = getattr(obj, "forward", obj) if hasattr(obj, "apply") else obj
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return None
+    params = list(sig.parameters.values())
+    if params and params[0].name in ("ctx", "self", "cls"):
+        params = params[1:]
+    return params
+
+
 def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]:
     if not device.startswith("cuda"):
         return [], "liger_kernel requires CUDA"
-    try:
-        liger_ops = importlib.import_module("liger_kernel.ops")
-    except Exception as exc:
-        return [], f"liger_kernel not installed ({type(exc).__name__})"
+    if _try_import("liger_kernel") is None:
+        return [], "liger_kernel not installed"
 
     targets: list[AuditTarget] = []
     dtypes = (torch.float16, torch.bfloat16, torch.float32)
 
-    rms_fn = getattr(liger_ops, "LigerRMSNormFunction", None)
-    if rms_fn is not None and hasattr(rms_fn, "apply"):
+    # 1. LigerRMSNormFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerRMSNormFunction"),
+            ("liger_kernel.ops.rms_norm", "LigerRMSNormFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, rms_fn = found
+        params = _introspect_params(rms_fn)
+        pnames = [p.name for p in params] if params else ["X", "W", "eps", "offset", "casting_mode"]
+        trailing: list[Any] = []
+        defaults_map: dict[str, Any] = {
+            "eps": 1e-6,
+            "offset": 0.0,
+            "casting_mode": "llama",
+            "in_place": False,
+        }
+        for name in pnames[2:]:
+            if name in defaults_map:
+                trailing.append(defaults_map[name])
+            else:
+                break
+        trailing_tuple = tuple(trailing)
+        trailing_repr = ", ".join(repr(v) for v in trailing_tuple)
+        setup_call = (
+            f"{attr_name}.apply(x, w, {trailing_repr})"
+            if trailing_repr
+            else f"{attr_name}.apply(x, w)"
+        )
         targets.append(
             AuditTarget(
                 suite="liger",
                 name="liger_kernel.LigerRMSNormFunction",
-                fn=lambda x, w: rms_fn.apply(x, w, 1e-6, 0.0, "llama", False),
+                fn=lambda x, w, _f=rms_fn, _t=trailing_tuple: _f.apply(x, w, *_t),
                 spec=KernelSpec(
                     name="liger_kernel.LigerRMSNormFunction",
                     inputs=(
@@ -253,19 +314,66 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
-                    target_import="liger_kernel.ops:LigerRMSNormFunction.apply",
+                    target_import=f"{mod_name}:{attr_name}.apply",
                     target_setup=(
-                        "from liger_kernel.ops import LigerRMSNormFunction\n"
-                        "kernel_fn = lambda x, w: LigerRMSNormFunction.apply("
-                        'x, w, 1e-6, 0.0, "llama", False)'
+                        f"from {mod_name} import {attr_name}\nkernel_fn = lambda x, w: {setup_call}"
                     ),
                     max_extreme_magnitude=100.0,
                 ),
             )
         )
 
-    swiglu_fn = getattr(liger_ops, "LigerSiLUMulFunction", None)
-    if swiglu_fn is not None and hasattr(swiglu_fn, "apply"):
+    # 2. LigerLayerNormFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerLayerNormFunction"),
+            ("liger_kernel.ops.layer_norm", "LigerLayerNormFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, ln_fn = found
+        params = _introspect_params(ln_fn)
+        has_eps = params is None or len(params) >= 4
+        ln_call = f"{attr_name}.apply(x, w, b, 1e-6)" if has_eps else f"{attr_name}.apply(x, w, b)"
+        targets.append(
+            AuditTarget(
+                suite="liger",
+                name="liger_kernel.LigerLayerNormFunction",
+                fn=(
+                    (lambda x, w, b, _f=ln_fn: _f.apply(x, w, b, 1e-6))
+                    if has_eps
+                    else (lambda x, w, b, _f=ln_fn: _f.apply(x, w, b))
+                ),
+                spec=KernelSpec(
+                    name="liger_kernel.LigerLayerNormFunction",
+                    inputs=(
+                        TensorSpec("x", ("B", "T", "H"), dtypes=dtypes),
+                        TensorSpec("w", ("H",), dtypes=dtypes, allow_broadcast=False),
+                        TensorSpec("b", ("H",), dtypes=dtypes, allow_broadcast=False),
+                    ),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 5),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}.apply",
+                    target_setup=(
+                        f"from {mod_name} import {attr_name}\nkernel_fn = lambda x, w, b: {ln_call}"
+                    ),
+                    max_extreme_magnitude=100.0,
+                ),
+            )
+        )
+
+    # 3. LigerSiLUMulFunction (SwiGLU)
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerSiLUMulFunction"),
+            ("liger_kernel.ops.swiglu", "LigerSiLUMulFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, swiglu_fn = found
         targets.append(
             AuditTarget(
                 suite="liger",
@@ -282,8 +390,271 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
-                    target_import="liger_kernel.ops:LigerSiLUMulFunction.apply",
+                    target_import=f"{mod_name}:{attr_name}.apply",
                     max_extreme_magnitude=20.0,
+                ),
+            )
+        )
+
+    # 4. LigerGEGLUMulFunction / LigerGELUMulFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerGEGLUMulFunction"),
+            ("liger_kernel.ops", "LigerGELUMulFunction"),
+            ("liger_kernel.ops.geglu", "LigerGELUMulFunction"),
+            ("liger_kernel.ops.geglu", "LigerGEGLUMulFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, geglu_fn = found
+        targets.append(
+            AuditTarget(
+                suite="liger",
+                name=f"liger_kernel.{attr_name}",
+                fn=geglu_fn.apply,
+                spec=KernelSpec(
+                    name=f"liger_kernel.{attr_name}",
+                    inputs=(
+                        TensorSpec("a", ("B", "T", "H"), dtypes=dtypes),
+                        TensorSpec("b", ("B", "T", "H"), dtypes=dtypes),
+                    ),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 5),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}.apply",
+                    max_extreme_magnitude=20.0,
+                ),
+            )
+        )
+
+    # 5. LigerRopeFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerRopeFunction"),
+            ("liger_kernel.ops.rope", "LigerRopeFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, rope_fn = found
+        params = _introspect_params(rope_fn)
+        if params is None or len(params) >= 4:
+            targets.append(
+                AuditTarget(
+                    suite="liger",
+                    name="liger_kernel.LigerRopeFunction",
+                    fn=rope_fn.apply,
+                    spec=KernelSpec(
+                        name="liger_kernel.LigerRopeFunction",
+                        inputs=(
+                            TensorSpec("q", ("B", "H", "T", "D"), dtypes=dtypes),
+                            TensorSpec("k", ("B", "H", "T", "D"), dtypes=dtypes),
+                            TensorSpec("cos", ("B", "T", "D"), dtypes=dtypes),
+                            TensorSpec("sin", ("B", "T", "D"), dtypes=dtypes),
+                        ),
+                        dim_specs={
+                            "B": DimSpec("B", 1, 3),
+                            "H": DimSpec("H", 1, 5),
+                            "T": DimSpec("T", 1, 33),
+                            "D": DimSpec("D", 16, 64, multiple_of=2),
+                        },
+                        target_import=f"{mod_name}:{attr_name}.apply",
+                        max_extreme_magnitude=20.0,
+                    ),
+                )
+            )
+
+    # 6. LigerCrossEntropyFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerCrossEntropyFunction"),
+            ("liger_kernel.ops.cross_entropy", "LigerCrossEntropyFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, ce_fn = found
+        params = _introspect_params(ce_fn)
+        if params is None or len(params) >= 2:
+            targets.append(
+                AuditTarget(
+                    suite="liger",
+                    name="liger_kernel.LigerCrossEntropyFunction",
+                    fn=ce_fn.apply,
+                    spec=KernelSpec(
+                        name="liger_kernel.LigerCrossEntropyFunction",
+                        inputs=(
+                            TensorSpec("logits", ("N", "V"), dtypes=dtypes),
+                            TensorSpec(
+                                "target",
+                                ("N",),
+                                dtypes=(torch.int64,),
+                                value_range=(0.0, 16.0),
+                                allow_broadcast=False,
+                            ),
+                        ),
+                        dim_specs={
+                            "N": DimSpec("N", 1, 33),
+                            "V": DimSpec("V", 16, 257),
+                        },
+                        target_import=f"{mod_name}:{attr_name}.apply",
+                        max_extreme_magnitude=20.0,
+                    ),
+                )
+            )
+
+    # 7. LigerFusedLinearCrossEntropyFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerFusedLinearCrossEntropyFunction"),
+            (
+                "liger_kernel.ops.fused_linear_cross_entropy",
+                "LigerFusedLinearCrossEntropyFunction",
+            ),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, flce_fn = found
+        params = _introspect_params(flce_fn)
+        if params is None or len(params) >= 3:
+            targets.append(
+                AuditTarget(
+                    suite="liger",
+                    name="liger_kernel.LigerFusedLinearCrossEntropyFunction",
+                    fn=flce_fn.apply,
+                    spec=KernelSpec(
+                        name="liger_kernel.LigerFusedLinearCrossEntropyFunction",
+                        inputs=(
+                            TensorSpec("x", ("N", "H"), dtypes=dtypes),
+                            TensorSpec("weight", ("V", "H"), dtypes=dtypes),
+                            TensorSpec(
+                                "target",
+                                ("N",),
+                                dtypes=(torch.int64,),
+                                value_range=(0.0, 16.0),
+                                allow_broadcast=False,
+                            ),
+                        ),
+                        dim_specs={
+                            "N": DimSpec("N", 1, 17),
+                            "H": DimSpec("H", 16, 129),
+                            "V": DimSpec("V", 16, 129),
+                        },
+                        target_import=f"{mod_name}:{attr_name}.apply",
+                        max_extreme_magnitude=10.0,
+                    ),
+                )
+            )
+
+    # 8. LigerDytFunction / LigerDyTFunction (Dynamic Tanh)
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerDytFunction"),
+            ("liger_kernel.ops", "LigerDyTFunction"),
+            ("liger_kernel.ops.dyt", "LigerDytFunction"),
+            ("liger_kernel.ops.dyt", "LigerDyTFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, dyt_fn = found
+        params = _introspect_params(dyt_fn)
+        pnames = [p.name.lower() for p in params] if params else ["x", "alpha", "gamma", "beta"]
+        dyt_inputs: list[TensorSpec] = [TensorSpec("x", ("B", "T", "H"), dtypes=dtypes)]
+        if len(pnames) >= 2:
+            dyt_inputs.append(
+                TensorSpec(
+                    "alpha",
+                    (1,),
+                    dtypes=dtypes,
+                    allow_broadcast=False,
+                    allow_non_contiguous=False,
+                )
+            )
+        if len(pnames) >= 3 and any(k in pnames[2] for k in ("gamma", "weight", "w")):
+            dyt_inputs.append(TensorSpec("gamma", ("H",), dtypes=dtypes, allow_broadcast=False))
+        if len(pnames) >= 4 and any(k in pnames[3] for k in ("beta", "bias", "b")):
+            dyt_inputs.append(TensorSpec("beta", ("H",), dtypes=dtypes, allow_broadcast=False))
+        targets.append(
+            AuditTarget(
+                suite="liger",
+                name=f"liger_kernel.{attr_name}",
+                fn=dyt_fn.apply,
+                spec=KernelSpec(
+                    name=f"liger_kernel.{attr_name}",
+                    inputs=tuple(dyt_inputs),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 5),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}.apply",
+                    max_extreme_magnitude=20.0,
+                ),
+            )
+        )
+
+    # 9. LigerGroupNormFunction
+    found = _resolve_attr(
+        (
+            ("liger_kernel.ops", "LigerGroupNormFunction"),
+            ("liger_kernel.ops.group_norm", "LigerGroupNormFunction"),
+        )
+    )
+    if found is not None and hasattr(found[2], "apply"):
+        mod_name, attr_name, gn_fn = found
+        params = _introspect_params(gn_fn)
+        pnames = [p.name.lower() for p in params] if params else []
+        has_num_channels = "num_channels" in pnames
+        if has_num_channels:
+
+            def _gn_with_channels(
+                x: torch.Tensor,
+                w: torch.Tensor,
+                b: torch.Tensor,
+                _f: Any = gn_fn,
+            ) -> Any:
+                return _f.apply(x, w, b, 4, x.shape[1], 1e-6)
+
+            gn_callable: Callable[..., Any] = _gn_with_channels
+            gn_setup = (
+                f"from {mod_name} import {attr_name}\n"
+                f"kernel_fn = lambda x, w, b: {attr_name}.apply(x, w, b, 4, x.shape[1], 1e-6)"
+            )
+        else:
+
+            def _gn_no_channels(
+                x: torch.Tensor,
+                w: torch.Tensor,
+                b: torch.Tensor,
+                _f: Any = gn_fn,
+            ) -> Any:
+                return _f.apply(x, w, b, 4, 1e-6)
+
+            gn_callable = _gn_no_channels
+            gn_setup = (
+                f"from {mod_name} import {attr_name}\n"
+                f"kernel_fn = lambda x, w, b: {attr_name}.apply(x, w, b, 4, 1e-6)"
+            )
+        targets.append(
+            AuditTarget(
+                suite="liger",
+                name="liger_kernel.LigerGroupNormFunction",
+                fn=gn_callable,
+                spec=KernelSpec(
+                    name="liger_kernel.LigerGroupNormFunction",
+                    inputs=(
+                        TensorSpec("x", ("B", "C", "L"), dtypes=dtypes),
+                        TensorSpec("w", ("C",), dtypes=dtypes, allow_broadcast=False),
+                        TensorSpec("b", ("C",), dtypes=dtypes, allow_broadcast=False),
+                    ),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 4),
+                        "C": DimSpec("C", 8, 64, multiple_of=4),
+                        "L": DimSpec("L", 4, 33),
+                    },
+                    target_import=f"{mod_name}:{attr_name}.apply",
+                    target_setup=gn_setup,
+                    max_extreme_magnitude=50.0,
                 ),
             )
         )
@@ -296,42 +667,268 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
 def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
     if not device.startswith("cuda"):
         return [], "fla (flash-linear-attention) requires CUDA"
-    try:
-        fla_ops = importlib.import_module("fla.ops.gla")
-    except Exception as exc:
-        return [], f"fla not installed ({type(exc).__name__})"
+    if _try_import("fla") is None:
+        return [], "fla not installed"
 
     targets: list[AuditTarget] = []
-    dtypes = (torch.float16, torch.bfloat16)
+    dtypes_lp = (torch.float16, torch.bfloat16)
+    dtypes_3 = (torch.float16, torch.bfloat16, torch.float32)
+    seq_dims = {
+        "B": DimSpec("B", 1, 3),
+        "T": DimSpec("T", 16, 65),
+        "H": DimSpec("H", 1, 4),
+        "D": DimSpec("D", 16, 64, multiple_of=16),
+    }
 
-    chunk_gla = getattr(fla_ops, "chunk_gla", None)
-    if callable(chunk_gla):
+    # 1. fla.ops.utils.softmax_fwd
+    found = _resolve_attr(
+        (
+            ("fla.ops.utils.softmax", "softmax_fwd"),
+            ("fla.ops.utils", "softmax_fwd"),
+        )
+    )
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
         targets.append(
             AuditTarget(
                 suite="fla",
-                name="fla.ops.gla.chunk_gla",
-                fn=chunk_gla,
+                name="fla.ops.utils.softmax_fwd",
+                fn=fn_obj,
                 spec=KernelSpec(
-                    name="fla.ops.gla.chunk_gla",
+                    name="fla.ops.utils.softmax_fwd",
+                    inputs=(TensorSpec("x", ("B", "T", "H"), dtypes=dtypes_3),),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 4),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=50.0,
+                ),
+            )
+        )
+
+    # 2. fla.ops.utils.logsumexp_fwd
+    found = _resolve_attr(
+        (
+            ("fla.ops.utils.logsumexp", "logsumexp_fwd"),
+            ("fla.ops.utils", "logsumexp_fwd"),
+        )
+    )
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name="fla.ops.utils.logsumexp_fwd",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name="fla.ops.utils.logsumexp_fwd",
+                    inputs=(TensorSpec("x", ("B", "T", "H"), dtypes=dtypes_3),),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 4),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=50.0,
+                ),
+            )
+        )
+
+    # 3 & 4. fla.ops.gla.{chunk_gla, fused_recurrent_gla}
+    for op_name in ("chunk_gla", "fused_recurrent_gla"):
+        found = _resolve_attr((("fla.ops.gla", op_name),))
+        if found is None or not callable(found[2]):
+            continue
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.ops.gla.{op_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.ops.gla.{op_name}",
                     inputs=(
-                        TensorSpec("q", ("B", "T", "H", "D"), dtypes=dtypes),
-                        TensorSpec("k", ("B", "T", "H", "D"), dtypes=dtypes),
-                        TensorSpec("v", ("B", "T", "H", "D"), dtypes=dtypes),
+                        TensorSpec("q", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("k", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("v", ("B", "T", "H", "D"), dtypes=dtypes_lp),
                         TensorSpec(
                             "g",
                             ("B", "T", "H", "D"),
-                            dtypes=dtypes,
+                            dtypes=dtypes_lp,
                             value_range=(-4.0, -0.1),
                         ),
                     ),
-                    dim_specs={
-                        "B": DimSpec("B", 1, 3),
-                        "T": DimSpec("T", 16, 65),
-                        "H": DimSpec("H", 1, 4),
-                        "D": DimSpec("D", 16, 64, multiple_of=16),
-                    },
-                    target_import="fla.ops.gla:chunk_gla",
+                    dim_specs=dict(seq_dims),
+                    target_import=f"{mod_name}:{attr_name}",
                     max_extreme_magnitude=10.0,
+                ),
+            )
+        )
+
+    # 5 & 6. fla.ops.retention.{chunk_retention, fused_recurrent_retention}
+    for op_name in ("chunk_retention", "fused_recurrent_retention"):
+        found = _resolve_attr((("fla.ops.retention", op_name),))
+        if found is None or not callable(found[2]):
+            continue
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.ops.retention.{op_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.ops.retention.{op_name}",
+                    inputs=(
+                        TensorSpec("q", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("k", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("v", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                    ),
+                    dim_specs=dict(seq_dims),
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=10.0,
+                ),
+            )
+        )
+
+    # 7 & 8. fla.ops.gated_delta_rule.{chunk_gated_delta_rule, fused_recurrent_gated_delta_rule}
+    for op_name in ("chunk_gated_delta_rule", "fused_recurrent_gated_delta_rule"):
+        found = _resolve_attr((("fla.ops.gated_delta_rule", op_name),))
+        if found is None or not callable(found[2]):
+            continue
+        mod_name, attr_name, fn_obj = found
+        params = _introspect_params(fn_obj)
+        pnames = [p.name for p in params] if params else ["q", "k", "v", "g", "beta"]
+        g_spec = TensorSpec("g", ("B", "T", "H"), dtypes=dtypes_lp, value_range=(-4.0, -0.1))
+        beta_spec = TensorSpec("beta", ("B", "T", "H"), dtypes=dtypes_lp, value_range=(0.01, 0.99))
+        if len(pnames) >= 5 and pnames[3] == "beta" and pnames[4] == "g":
+            tail_specs = (beta_spec, g_spec)
+        else:
+            tail_specs = (g_spec, beta_spec)
+        extra_kw: dict[str, Any] = {}
+        if "use_qk_l2norm_in_kernel" in pnames:
+            extra_kw["use_qk_l2norm_in_kernel"] = True
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.ops.gated_delta_rule.{op_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.ops.gated_delta_rule.{op_name}",
+                    inputs=(
+                        TensorSpec("q", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("k", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("v", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        *tail_specs,
+                    ),
+                    dim_specs=dict(seq_dims),
+                    static_kwargs=extra_kw,
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=4.0,
+                ),
+            )
+        )
+
+    # 9. fla.ops.simple_gla.chunk_simple_gla
+    found = _resolve_attr((("fla.ops.simple_gla", "chunk_simple_gla"),))
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name="fla.ops.simple_gla.chunk_simple_gla",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name="fla.ops.simple_gla.chunk_simple_gla",
+                    inputs=(
+                        TensorSpec("q", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("k", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec("v", ("B", "T", "H", "D"), dtypes=dtypes_lp),
+                        TensorSpec(
+                            "g",
+                            ("B", "T", "H"),
+                            dtypes=dtypes_lp,
+                            value_range=(-4.0, -0.1),
+                        ),
+                    ),
+                    dim_specs=dict(seq_dims),
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=10.0,
+                ),
+            )
+        )
+
+    # 10. fla.modules.rmsnorm (functional rms_norm)
+    found = _resolve_attr(
+        (
+            ("fla.modules.rmsnorm", "rms_norm"),
+            ("fla.modules.rmsnorm", "rmsnorm"),
+            ("fla.modules", "rms_norm"),
+        )
+    )
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
+        params = _introspect_params(fn_obj)
+        rms_inputs: list[TensorSpec] = [
+            TensorSpec("x", ("B", "T", "H"), dtypes=dtypes_3),
+            TensorSpec("weight", ("H",), dtypes=dtypes_3, allow_broadcast=False),
+        ]
+        if (
+            params is not None
+            and len(params) >= 3
+            and params[2].default is inspect.Parameter.empty
+            and "bias" in params[2].name.lower()
+        ):
+            rms_inputs.append(TensorSpec("bias", ("H",), dtypes=dtypes_3, allow_broadcast=False))
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.modules.{attr_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.modules.{attr_name}",
+                    inputs=tuple(rms_inputs),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 5),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=100.0,
+                ),
+            )
+        )
+
+    # 11. fla.modules.layernorm (functional layer_norm)
+    found = _resolve_attr(
+        (
+            ("fla.modules.layernorm", "layer_norm"),
+            ("fla.modules.layernorm", "layernorm"),
+            ("fla.modules", "layer_norm"),
+        )
+    )
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.modules.{attr_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.modules.{attr_name}",
+                    inputs=(
+                        TensorSpec("x", ("B", "T", "H"), dtypes=dtypes_3),
+                        TensorSpec("weight", ("H",), dtypes=dtypes_3, allow_broadcast=False),
+                        TensorSpec("bias", ("H",), dtypes=dtypes_3, allow_broadcast=False),
+                    ),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 5),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 16, 257),
+                    },
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=100.0,
                 ),
             )
         )

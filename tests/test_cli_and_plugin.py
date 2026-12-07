@@ -297,3 +297,155 @@ def test_colab_l4_runner_skip_pytest_flag(tmp_path: Path) -> None:
     report_text = (tmp_path / "audit_report.md").read_text(encoding="utf-8")
     assert "Skipped (`--skip-pytest`)." in report_text
     assert "[1/" in proc.stdout
+
+
+def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    from collections.abc import Callable
+    from typing import Any
+
+    from kernelfuzz import (
+        ContractKind,
+        FailureKind,
+        FailureRecord,
+        assert_zero_kernelfuzz_imports,
+        emit_standalone_reproducer,
+        generate_fuzz_case,
+    )
+    from kernelfuzz.audit import _discover_fla_targets, _discover_liger_targets
+
+    def _make_autograd_stub(fwd_fn: Callable[..., Any]) -> type:
+        return type(
+            "StubFn",
+            (),
+            {"forward": staticmethod(fwd_fn), "apply": staticmethod(lambda *a, **k: a[0])},
+        )
+
+    # Fake liger_kernel module hierarchy covering all 9 targets.
+    liger_pkg = types.ModuleType("liger_kernel")
+    liger_ops = types.ModuleType("liger_kernel.ops")
+    liger_ops.LigerRMSNormFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, X, W, eps, offset=0.0, casting_mode="llama", in_place=True: X
+    )
+    liger_ops.LigerLayerNormFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, X, W, B, eps: X
+    )
+    liger_ops.LigerSiLUMulFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, a, b: a
+    )
+    liger_ops.LigerGELUMulFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, a, b: a
+    )
+    liger_ops.LigerRopeFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, q, k, cos, sin, position_ids=None, unsqueeze_dim=1: (q, k)
+    )
+    liger_ops.LigerCrossEntropyFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, _input, target, weight=None, ignore_index=-100: _input
+    )
+    liger_ops.LigerFusedLinearCrossEntropyFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, _input, weight, target, bias=None: _input
+    )
+    liger_ops.LigerDytFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, x, alpha, gamma, beta: x
+    )
+    liger_ops.LigerGroupNormFunction = _make_autograd_stub(  # type: ignore[attr-defined]
+        lambda ctx, X, weight, bias, num_groups, num_channels, eps: X
+    )
+    monkeypatch.setitem(sys.modules, "liger_kernel", liger_pkg)
+    monkeypatch.setitem(sys.modules, "liger_kernel.ops", liger_ops)
+
+    liger_targets, liger_skip = _discover_liger_targets("cuda")
+    assert liger_skip is None
+    assert len(liger_targets) == 9
+    liger_names = {t.name for t in liger_targets}
+    assert {
+        "liger_kernel.LigerRMSNormFunction",
+        "liger_kernel.LigerLayerNormFunction",
+        "liger_kernel.LigerSiLUMulFunction",
+        "liger_kernel.LigerGELUMulFunction",
+        "liger_kernel.LigerRopeFunction",
+        "liger_kernel.LigerCrossEntropyFunction",
+        "liger_kernel.LigerFusedLinearCrossEntropyFunction",
+        "liger_kernel.LigerDytFunction",
+        "liger_kernel.LigerGroupNormFunction",
+    } == liger_names
+
+    # Verify mixed float + int64 target keeps float inputs same dtype and target int64.
+    flce = next(
+        t for t in liger_targets if t.name == "liger_kernel.LigerFusedLinearCrossEntropyFunction"
+    )
+    flce_case = generate_fuzz_case(flce.spec, ContractKind.STRIDE_VIEW, seed=7, device="cpu")
+    assert flce_case.tensors[0].dtype == flce_case.tensors[1].dtype
+    assert flce_case.tensors[0].dtype in ("float16", "bfloat16", "float32")
+    assert flce_case.tensors[2].dtype == "int64"
+
+    # Fake fla module hierarchy covering all 11 targets.
+    fla_pkg = types.ModuleType("fla")
+    fla_ops = types.ModuleType("fla.ops")
+    fla_utils = types.ModuleType("fla.ops.utils")
+    fla_softmax = types.ModuleType("fla.ops.utils.softmax")
+    fla_lse = types.ModuleType("fla.ops.utils.logsumexp")
+    fla_gla = types.ModuleType("fla.ops.gla")
+    fla_ret = types.ModuleType("fla.ops.retention")
+    fla_gdr = types.ModuleType("fla.ops.gated_delta_rule")
+    fla_sgla = types.ModuleType("fla.ops.simple_gla")
+    fla_mods = types.ModuleType("fla.modules")
+    fla_rms = types.ModuleType("fla.modules.rmsnorm")
+    fla_ln = types.ModuleType("fla.modules.layernorm")
+
+    fla_softmax.softmax_fwd = lambda x, dtype=None: x  # type: ignore[attr-defined]
+    fla_lse.logsumexp_fwd = lambda x, scale=None, dtype=None: x  # type: ignore[attr-defined]
+    fla_gla.chunk_gla = lambda q, k, v, g: (q, None)  # type: ignore[attr-defined]
+    fla_gla.fused_recurrent_gla = lambda q, k, v, gk=None: (q, None)  # type: ignore[attr-defined]
+    fla_ret.chunk_retention = lambda q, k, v: (q, None)  # type: ignore[attr-defined]
+    fla_ret.fused_recurrent_retention = lambda q, k, v: (q, None)  # type: ignore[attr-defined]
+    fla_gdr.chunk_gated_delta_rule = (  # type: ignore[attr-defined]
+        lambda q, k, v, g, beta, use_qk_l2norm_in_kernel=False: (q, None)
+    )
+    fla_gdr.fused_recurrent_gated_delta_rule = (  # type: ignore[attr-defined]
+        lambda q, k, v, g, beta, use_qk_l2norm_in_kernel=False: (q, None)
+    )
+    fla_sgla.chunk_simple_gla = lambda q, k, v, g=None: (q, None)  # type: ignore[attr-defined]
+    fla_rms.rms_norm = lambda x, weight, bias=None, eps=1e-6: x  # type: ignore[attr-defined]
+    fla_ln.layer_norm = lambda x, weight, bias, eps=1e-6: x  # type: ignore[attr-defined]
+
+    for mname, mod in (
+        ("fla", fla_pkg),
+        ("fla.ops", fla_ops),
+        ("fla.ops.utils", fla_utils),
+        ("fla.ops.utils.softmax", fla_softmax),
+        ("fla.ops.utils.logsumexp", fla_lse),
+        ("fla.ops.gla", fla_gla),
+        ("fla.ops.retention", fla_ret),
+        ("fla.ops.gated_delta_rule", fla_gdr),
+        ("fla.ops.simple_gla", fla_sgla),
+        ("fla.modules", fla_mods),
+        ("fla.modules.rmsnorm", fla_rms),
+        ("fla.modules.layernorm", fla_ln),
+    ):
+        monkeypatch.setitem(sys.modules, mname, mod)
+
+    fla_targets, fla_skip = _discover_fla_targets("cuda")
+    assert fla_skip is None
+    assert len(fla_targets) == 11
+    gdr = next(
+        t for t in fla_targets if t.name == "fla.ops.gated_delta_rule.chunk_gated_delta_rule"
+    )
+    assert gdr.spec.static_kwargs.get("use_qk_l2norm_in_kernel") is True
+
+    # Verify EVERY discovered liger + fla target emits valid standalone code with real imports!
+    for target in [*liger_targets, *fla_targets]:
+        assert target.spec.target_import is not None
+        case = generate_fuzz_case(target.spec, ContractKind.STRIDE_VIEW, seed=1, device="cuda")
+        fake_fail = FailureRecord(
+            kernel_name=target.name,
+            contract=ContractKind.STRIDE_VIEW,
+            kind=FailureKind.OUTPUT_MISMATCH,
+            message="synthetic",
+            case=case,
+        )
+        code = emit_standalone_reproducer(target.spec, fake_fail, fn=target.fn)
+        assert "your_module" not in code, f"{target.name} emitted placeholder import:\n{code}"
+        assert_zero_kernelfuzz_imports(code)

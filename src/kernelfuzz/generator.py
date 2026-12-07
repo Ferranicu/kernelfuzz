@@ -191,19 +191,43 @@ def generate_fuzz_case(
             shape.append(dim_values[d_spec.symbol])
         resolved_shapes.append(tuple(shape))
 
-    # Pick dtypes (shared across inputs when kernel_spec.same_dtype_inputs is True).
+    # Pick dtypes (share floating-point dtype across float inputs when same_dtype_inputs=True,
+    # while allowing non-float inputs such as int64 target indices to keep their own dtype).
     if kernel_spec.same_dtype_inputs and kernel_spec.inputs:
-        common_dtypes = list(kernel_spec.inputs[0].dtypes)
-        for t_spec in kernel_spec.inputs[1:]:
-            common_dtypes = [d for d in common_dtypes if d in t_spec.dtypes]
-        if contract == ContractKind.PRECISION_STABILITY:
-            low_prec = [d for d in common_dtypes if d in (torch.float16, torch.bfloat16)]
-            chosen_common = rng.choice(low_prec) if low_prec else rng.choice(common_dtypes)
+        float_specs = [
+            t_spec
+            for t_spec in kernel_spec.inputs
+            if any(d.is_floating_point for d in t_spec.dtypes)
+        ]
+        if float_specs:
+            common_floats = [d for d in float_specs[0].dtypes if d.is_floating_point]
+            for t_spec in float_specs[1:]:
+                common_floats = [d for d in common_floats if d in t_spec.dtypes]
+            if contract == ContractKind.PRECISION_STABILITY:
+                low_prec = [d for d in common_floats if d in (torch.float16, torch.bfloat16)]
+                chosen_float = (
+                    rng.choice(low_prec)
+                    if low_prec
+                    else (rng.choice(common_floats) if common_floats else float_specs[0].dtypes[0])
+                )
+            else:
+                chosen_float = (
+                    rng.choice(common_floats) if common_floats else float_specs[0].dtypes[0]
+                )
+            dtypes = [
+                chosen_float
+                if any(d.is_floating_point for d in t_spec.dtypes)
+                else rng.choice(t_spec.dtypes)
+                for t_spec in kernel_spec.inputs
+            ]
         else:
+            common_dtypes = list(kernel_spec.inputs[0].dtypes)
+            for t_spec in kernel_spec.inputs[1:]:
+                common_dtypes = [d for d in common_dtypes if d in t_spec.dtypes]
             chosen_common = (
                 rng.choice(common_dtypes) if common_dtypes else kernel_spec.inputs[0].dtypes[0]
             )
-        dtypes = [chosen_common for _ in kernel_spec.inputs]
+            dtypes = [chosen_common for _ in kernel_spec.inputs]
     else:
         dtypes = []
         for t_spec in kernel_spec.inputs:
