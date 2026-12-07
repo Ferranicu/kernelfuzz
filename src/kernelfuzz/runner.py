@@ -1,0 +1,529 @@
+"""Main self-differential fuzzing engine orchestrating all contracts and shrinking."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import replace
+from typing import Any
+
+import torch
+
+from kernelfuzz.codegen import emit_standalone_reproducer
+from kernelfuzz.generator import generate_fuzz_case, materialize_case
+from kernelfuzz.graph import run_graph_contract
+from kernelfuzz.oracle import compare_outputs, flatten_outputs
+from kernelfuzz.shrinker import shrink_failure
+from kernelfuzz.spec import (
+    ContractKind,
+    FailureKind,
+    FailureRecord,
+    FuzzCase,
+    FuzzConfig,
+    FuzzReport,
+    KernelSpec,
+    LayoutKind,
+    ValueDist,
+)
+from kernelfuzz.sync_trap import HiddenSyncError, SyncTrap, suspend_sync_trap
+
+
+def _resolve_call_kwargs(
+    spec: KernelSpec,
+    case: FuzzCase,
+    ref_tensors: tuple[torch.Tensor, ...],
+) -> dict[str, Any]:
+    kwargs = case.kwargs_dict
+    if spec.kwargs_factory is not None:
+        with suspend_sync_trap():
+            kwargs.update(spec.kwargs_factory(ref_tensors))
+    return kwargs
+
+
+def _active_contracts(spec: KernelSpec, config: FuzzConfig) -> tuple[ContractKind, ...]:
+    enabled: list[ContractKind] = []
+    for c in config.contracts:
+        if c == ContractKind.ALIASING and not (
+            spec.check_aliasing and (len(spec.inputs) >= 2 or spec.supports_out)
+        ):
+            continue
+        if c == ContractKind.PRECISION_STABILITY and not spec.check_precision:
+            continue
+        if c == ContractKind.CUDA_GRAPH and not spec.check_graph:
+            continue
+        if c == ContractKind.SYNC_TRAP and not spec.check_sync:
+            continue
+        enabled.append(c)
+    return tuple(enabled)
+
+
+def _evaluate_precision(
+    fn: Callable[..., Any],
+    spec: KernelSpec,
+    case: FuzzCase,
+    ref_tensors: tuple[torch.Tensor, ...],
+    kwargs: dict[str, Any],
+) -> FailureRecord | None:
+    low_prec_dtypes = {torch.float16, torch.bfloat16}
+    if not any(t.dtype in low_prec_dtypes for t in ref_tensors):
+        return None
+    if any(t.numel() == 0 for t in ref_tensors):
+        return None
+
+    try:
+        actual_raw = fn(*(t.clone() for t in ref_tensors), **kwargs)
+        fp32_inputs = tuple(
+            t.detach().to(torch.float32) if t.is_floating_point() else t.clone()
+            for t in ref_tensors
+        )
+        fp32_kwargs = spec.kwargs_factory(fp32_inputs) if spec.kwargs_factory is not None else {}
+        merged_fp32_kwargs = {**case.kwargs_dict, **fp32_kwargs}
+        expected_fp32_raw = fn(*fp32_inputs, **merged_fp32_kwargs)
+    except Exception as exc:
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=ContractKind.PRECISION_STABILITY,
+            kind=FailureKind.RUNTIME_EXCEPTION,
+            message=f"Precision check raised {type(exc).__name__}: {exc}",
+            case=case,
+        )
+
+    actual_ts = flatten_outputs(actual_raw)
+    expected_ts = tuple(
+        e.to(dtype=a.dtype) if e.is_floating_point() and a.is_floating_point() else e
+        for a, e in zip(actual_ts, flatten_outputs(expected_fp32_raw), strict=True)
+    )
+
+    # Wider tolerances for fp16/bf16 vs fp32 upcast, while keeping strict NaN/Inf masks.
+    has_bf16 = any(a.dtype == torch.bfloat16 for a in actual_ts)
+    rtol = spec.rtol if spec.rtol is not None else (6e-2 if has_bf16 else 3e-2)
+    atol = spec.atol if spec.atol is not None else (6e-2 if has_bf16 else 3e-2)
+    cmp = compare_outputs(
+        actual_ts,
+        expected_ts,
+        rtol=rtol,
+        atol=atol,
+        mismatch_kind=FailureKind.PRECISION_DIVERGENCE,
+    )
+    if not cmp.passed:
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=ContractKind.PRECISION_STABILITY,
+            kind=FailureKind.PRECISION_DIVERGENCE,
+            message=f"Low-precision divergence vs fp32-upcast: {cmp.message}",
+            case=case,
+            max_abs_err=cmp.max_abs_err,
+            max_rel_err=cmp.max_rel_err,
+        )
+    return None
+
+
+def evaluate_case(
+    fn: Callable[..., Any],
+    spec: KernelSpec,
+    case: FuzzCase,
+) -> FailureRecord | None:
+    """Evaluate one deterministic ``FuzzCase`` and return a ``FailureRecord`` if violated."""
+    mat = materialize_case(case, kernel_spec=spec)
+    kwargs = _resolve_call_kwargs(spec, case, mat.reference_tensors)
+
+    if case.contract == ContractKind.SYNC_TRAP:
+        try:
+            with SyncTrap(device=case.device, trap_python_syncs=True):
+                _ = fn(*(t.clone() for t in mat.reference_tensors), **kwargs)
+        except HiddenSyncError as exc:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.SYNC_TRAP,
+                kind=FailureKind.HIDDEN_HOST_SYNC,
+                message=str(exc),
+                case=case,
+            )
+        except RuntimeError as exc:
+            if "sync" in str(exc).lower():
+                return FailureRecord(
+                    kernel_name=spec.name,
+                    contract=ContractKind.SYNC_TRAP,
+                    kind=FailureKind.HIDDEN_HOST_SYNC,
+                    message=f"CUDA sync debug mode triggered: {exc}",
+                    case=case,
+                )
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.SYNC_TRAP,
+                kind=FailureKind.RUNTIME_EXCEPTION,
+                message=f"Kernel raised {type(exc).__name__}: {exc}",
+                case=case,
+            )
+        return None
+
+    if case.contract == ContractKind.CUDA_GRAPH:
+        g_res = run_graph_contract(
+            fn,
+            mat.reference_tensors,
+            kwargs,
+            seed=case.seed,
+            rtol=spec.rtol,
+            atol=spec.atol,
+        )
+        if not g_res.passed:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.CUDA_GRAPH,
+                kind=g_res.failure_kind or FailureKind.GRAPH_REPLAY_MISMATCH,
+                message=g_res.message,
+                case=case,
+                max_abs_err=g_res.max_abs_err,
+                max_rel_err=g_res.max_rel_err,
+            )
+        return None
+
+    if case.contract == ContractKind.PRECISION_STABILITY:
+        return _evaluate_precision(fn, spec, case, mat.reference_tensors, kwargs)
+
+    # STRIDE_VIEW, CANARY_WRITE, INPUT_IMMUTABILITY, ALIASING
+    ref_inputs = tuple(t.clone() for t in mat.reference_tensors)
+    ref_kwargs = dict(kwargs)
+    ref_out: torch.Tensor | None = None
+    if mat.out_tensor is not None:
+        ref_out = torch.empty(
+            mat.out_tensor.shape,
+            dtype=mat.out_tensor.dtype,
+            device=mat.out_tensor.device,
+        )
+        ref_kwargs["out"] = ref_out
+
+    try:
+        expected_raw = fn(*ref_inputs, **ref_kwargs)
+    except Exception as exc:
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=case.contract,
+            kind=FailureKind.RUNTIME_EXCEPTION,
+            message=f"Reference contiguous execution failed: {type(exc).__name__}: {exc}",
+            case=case,
+        )
+
+    mat.snapshot_inputs()
+    # Anti-false-pass guard: verify strides/offsets/data_ptrs right before calling the kernel!
+    mat.assert_all_view_invariants()
+
+    adv_kwargs = dict(kwargs)
+    if mat.out_tensor is not None:
+        adv_kwargs["out"] = mat.out_tensor
+
+    try:
+        actual_raw = fn(*mat.adversarial_tensors, **adv_kwargs)
+    except Exception as exc:
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=case.contract,
+            kind=FailureKind.RUNTIME_EXCEPTION,
+            message=f"Adversarial view execution raised {type(exc).__name__}: {exc}",
+            case=case,
+        )
+
+    # 1. Check canary guard bands on ALL input buffers and out_buffer (syncs CUDA first).
+    all_buffers = list(mat.adversarial_buffers)
+    if mat.out_buffer is not None:
+        all_buffers.append(mat.out_buffer)
+    for buf_idx, buf in enumerate(all_buffers):
+        violation = buf.check_canaries()
+        if violation is not None:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=ContractKind.CANARY_WRITE,
+                kind=FailureKind.CANARY_CORRUPTION,
+                message=f"Buffer[{buf_idx}]: {violation.summary()}",
+                case=case,
+                corrupted_canaries=violation.corrupted_count,
+                details={
+                    "region": violation.region,
+                    "first_index": violation.first_index,
+                    "expected_bits": violation.expected_bits,
+                    "observed_bits": violation.observed_bits,
+                },
+            )
+
+    # 2. Check read-only input immutability for non-mutating ops.
+    mutates_any = (
+        spec.inplace or any(t.mutates for t in spec.inputs) or case.out_mode == "alias_input_0"
+    )
+    if not mutates_any:
+        for buf_idx, buf in enumerate(mat.adversarial_buffers):
+            if not buf.check_input_unmodified():
+                return FailureRecord(
+                    kernel_name=spec.name,
+                    contract=ContractKind.INPUT_IMMUTABILITY,
+                    kind=FailureKind.INPUT_MUTATION,
+                    message=f"Read-only input[{buf_idx}] was silently mutated in-place",
+                    case=case,
+                )
+
+    # 3. Compare outputs (and mutated tensors / out_tensor).
+    mismatch_kind = (
+        FailureKind.ALIASING_CORRUPTION
+        if case.contract == ContractKind.ALIASING
+        else FailureKind.OUTPUT_MISMATCH
+    )
+    cmp = compare_outputs(
+        actual_raw,
+        expected_raw,
+        rtol=spec.rtol,
+        atol=spec.atol,
+        mismatch_kind=mismatch_kind,
+    )
+    if not cmp.passed:
+        return FailureRecord(
+            kernel_name=spec.name,
+            contract=case.contract,
+            kind=cmp.failure_kind or mismatch_kind,
+            message=cmp.message,
+            case=case,
+            max_abs_err=cmp.max_abs_err,
+            max_rel_err=cmp.max_rel_err,
+        )
+
+    if mat.out_tensor is not None and ref_out is not None:
+        cmp_out = compare_outputs(
+            mat.out_tensor,
+            ref_out,
+            rtol=spec.rtol,
+            atol=spec.atol,
+            mismatch_kind=mismatch_kind,
+        )
+        if not cmp_out.passed:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=case.contract,
+                kind=cmp_out.failure_kind or mismatch_kind,
+                message=f"out= buffer mismatch: {cmp_out.message}",
+                case=case,
+                max_abs_err=cmp_out.max_abs_err,
+                max_rel_err=cmp_out.max_rel_err,
+            )
+
+    if spec.inplace:
+        cmp_in = compare_outputs(
+            mat.adversarial_tensors,
+            ref_inputs,
+            rtol=spec.rtol,
+            atol=spec.atol,
+            mismatch_kind=mismatch_kind,
+        )
+        if not cmp_in.passed:
+            return FailureRecord(
+                kernel_name=spec.name,
+                contract=case.contract,
+                kind=cmp_in.failure_kind or mismatch_kind,
+                message=f"In-place mutated tensor mismatch: {cmp_in.message}",
+                case=case,
+                max_abs_err=cmp_in.max_abs_err,
+                max_rel_err=cmp_in.max_rel_err,
+            )
+
+    return None
+
+
+def _build_deterministic_schedule(
+    spec: KernelSpec,
+    config: FuzzConfig,
+) -> list[FuzzCase]:
+    """Build a deterministic schedule guaranteeing coverage of every enabled layout/contract."""
+    contracts = _active_contracts(spec, config)
+    if not contracts:
+        return []
+
+    cases: list[FuzzCase] = []
+    trial_seed = config.seed
+
+    # Phase 1: Guaranteed coverage of core adversarial layouts & edge cases so small trial
+    # budgets never miss a layout due to RNG variance.
+    if ContractKind.STRIDE_VIEW in contracts:
+        guaranteed_layouts = [
+            LayoutKind.SLICE_OFFSET,
+            LayoutKind.STRIDED_GAP,
+            LayoutKind.TRANSPOSED,
+            LayoutKind.NON_UNIT_LAST_STRIDE,
+            LayoutKind.BROADCAST_ZERO_STRIDE,
+        ]
+        for layout in guaranteed_layouts:
+            base = generate_fuzz_case(
+                spec,
+                ContractKind.STRIDE_VIEW,
+                trial_seed,
+                device=config.device,
+                allow_zero_length=False,
+            )
+            trial_seed += 1
+            if base.tensors and spec.inputs[0].allow_non_contiguous:
+                t0 = base.tensors[0]
+                if layout == LayoutKind.BROADCAST_ZERO_STRIDE and not (
+                    spec.inputs[0].allow_broadcast and any(d > 1 for d in t0.shape)
+                ):
+                    continue
+                if layout in (LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED) and len(t0.shape) < 2:
+                    continue
+                bdims = (
+                    (next(i for i, d in enumerate(t0.shape) if d > 1),)
+                    if layout == LayoutKind.BROADCAST_ZERO_STRIDE
+                    else ()
+                )
+                tdims = (
+                    (len(t0.shape) - 2, len(t0.shape) - 1)
+                    if layout == LayoutKind.TRANSPOSED
+                    else None
+                )
+                patched_t0 = replace(
+                    t0,
+                    layout=layout,
+                    offset=max(t0.offset, 3),
+                    row_pad=3 if layout == LayoutKind.STRIDED_GAP else 0,
+                    step=2 if layout == LayoutKind.NON_UNIT_LAST_STRIDE else 1,
+                    transpose_dims=tdims,
+                    broadcast_dims=bdims,
+                )
+                base = replace(base, tensors=(patched_t0, *base.tensors[1:]))
+            cases.append(base)
+
+    # Guaranteed zero-length trial when permitted by spec & config.
+    if (
+        config.allow_zero_length
+        and ContractKind.CANARY_WRITE in contracts
+        and spec.inputs
+        and any(
+            spec.resolve_dim_spec(d, allow_zero_default=spec.inputs[0].allow_zero_length).allow_zero
+            for d in spec.inputs[0].dims
+        )
+    ):
+        zcase = generate_fuzz_case(
+            spec,
+            ContractKind.CANARY_WRITE,
+            trial_seed,
+            device=config.device,
+            allow_zero_length=True,
+        )
+        trial_seed += 1
+        dmap = dict(zcase.dim_values)
+        for d_entry in spec.inputs[0].dims:
+            d_spec = spec.resolve_dim_spec(
+                d_entry, allow_zero_default=spec.inputs[0].allow_zero_length
+            )
+            if d_spec.allow_zero and not d_spec.symbol.startswith("_const_"):
+                dmap[d_spec.symbol] = 0
+                break
+        z_tensors = []
+        for t_spec, tc in zip(spec.inputs, zcase.tensors, strict=True):
+            sh = tuple(
+                dmap[spec.resolve_dim_spec(de, t_spec.allow_zero_length).symbol]
+                for de in t_spec.dims
+            )
+            z_tensors.append(replace(tc, shape=sh, broadcast_dims=()))
+        cases.append(
+            replace(zcase, tensors=tuple(z_tensors), dim_values=tuple(sorted(dmap.items())))
+        )
+
+    # Guaranteed precision-stability extreme trial for low-precision dtypes.
+    if ContractKind.PRECISION_STABILITY in contracts:
+        pcase = generate_fuzz_case(
+            spec,
+            ContractKind.PRECISION_STABILITY,
+            trial_seed,
+            device=config.device,
+            allow_zero_length=False,
+        )
+        trial_seed += 1
+        p_tensors = tuple(replace(tc, distribution=ValueDist.EXTREME_LARGE) for tc in pcase.tensors)
+        cases.append(replace(pcase, tensors=p_tensors))
+
+    # Guaranteed single trial for every other enabled contract (CANARY_WRITE, ALIASING,
+    # CUDA_GRAPH, SYNC_TRAP, INPUT_IMMUTABILITY).
+    for c in contracts:
+        cases.append(
+            generate_fuzz_case(
+                spec,
+                c,
+                trial_seed,
+                device=config.device,
+                allow_zero_length=config.allow_zero_length,
+            )
+        )
+        trial_seed += 1
+
+    # Phase 2: Fill remaining budget up to config.trials round-robin across contracts.
+    idx = 0
+    while len(cases) < config.trials:
+        c = contracts[idx % len(contracts)]
+        cases.append(
+            generate_fuzz_case(
+                spec,
+                c,
+                trial_seed,
+                device=config.device,
+                allow_zero_length=config.allow_zero_length,
+            )
+        )
+        trial_seed += 1
+        idx += 1
+
+    return cases[: max(config.trials, len(contracts))]
+
+
+def fuzz_kernel(
+    fn: Callable[..., Any],
+    spec: KernelSpec,
+    config: FuzzConfig | None = None,
+) -> FuzzReport:
+    """Fuzz ``fn`` across all configured contracts, shrink failures, and emit a reproducer."""
+    cfg = config or FuzzConfig()
+    schedule = _build_deterministic_schedule(spec, cfg)
+
+    failures: list[FailureRecord] = []
+    trials_run = 0
+    for case in schedule:
+        trials_run += 1
+        failure = evaluate_case(fn, spec, case)
+        if failure is not None:
+            failures.append(failure)
+            if cfg.fail_fast:
+                break
+
+    if not failures:
+        return FuzzReport(
+            kernel_name=spec.name,
+            seed=cfg.seed,
+            trials_run=trials_run,
+            device=cfg.device,
+        )
+
+    primary = failures[0]
+    shrunk_failure: FailureRecord = primary
+    initial_elements = primary.case.total_elements
+    shrunk_elements = initial_elements
+    shrink_steps = 0
+
+    if cfg.shrink:
+        s_res = shrink_failure(
+            lambda c: evaluate_case(fn, spec, c),
+            spec,
+            primary,
+            max_steps=cfg.max_shrink_steps,
+        )
+        shrunk_failure = s_res.failure
+        initial_elements = s_res.initial_elements
+        shrunk_elements = s_res.shrunk_elements
+        shrink_steps = s_res.steps_taken
+
+    repro_code = emit_standalone_reproducer(spec, shrunk_failure, fn=fn)
+
+    return FuzzReport(
+        kernel_name=spec.name,
+        seed=cfg.seed,
+        trials_run=trials_run,
+        device=cfg.device,
+        failures=tuple(failures),
+        shrunk_failure=shrunk_failure,
+        initial_elements=initial_elements,
+        shrunk_elements=shrunk_elements,
+        shrink_steps=shrink_steps,
+        reproducer_code=repro_code,
+    )
