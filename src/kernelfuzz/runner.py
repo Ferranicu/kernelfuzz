@@ -332,7 +332,11 @@ def evaluate_case(
                 buf_cursor += 1
             else:
                 input_to_buf[inp_idx] = input_to_buf.get(tc.alias_of, 0)
-            if t_spec.mutates or (inp_idx == 0 and case.out_mode == "alias_input_0"):
+            if (
+                t_spec.mutates
+                or t_spec.may_mutate
+                or (inp_idx == 0 and case.out_mode == "alias_input_0")
+            ):
                 mutated_buffer_indices.add(input_to_buf[inp_idx])
 
     for buf_idx, buf in enumerate(mat.adversarial_buffers):
@@ -434,6 +438,7 @@ def _patch_tensor_layout(
     if layout == LayoutKind.BROADCAST_ZERO_STRIDE and not (
         t_spec.allow_broadcast
         and not t_spec.mutates
+        and not t_spec.may_mutate
         and not spec.inplace
         and any(d > 1 for d in tc.shape)
     ):

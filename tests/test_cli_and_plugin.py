@@ -347,12 +347,26 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     liger_ops.LigerGELUMulFunction = _make_autograd_stub(  # type: ignore[attr-defined]
         lambda ctx, a, b: a
     )
-    liger_ops.LigerRopeFunction = _make_autograd_stub(  # type: ignore[attr-defined]
-        lambda ctx, q, k, cos, sin, position_ids=None, unsqueeze_dim=1: (
-            q.mul_(cos.unsqueeze(1) + 1.0),
-            k.mul_(sin.unsqueeze(1) + 1.0),
-        )
-    )
+
+    def _fake_rope_fwd(
+        ctx: Any,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: Any = None,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _ = (ctx, position_ids, unsqueeze_dim)
+        # Match liger_kernel/ops/rope.py: mutate in-place when transpose(1, 2) is contiguous,
+        # otherwise copy via .contiguous() and leave caller's non-contiguous view unmodified.
+        q_t = q.transpose(1, 2).contiguous()
+        k_t = k.transpose(1, 2).contiguous()
+        q_t.mul_(cos.unsqueeze(2) + 1.0)
+        k_t.mul_(sin.unsqueeze(2) + 1.0)
+        return q_t.transpose(1, 2), k_t.transpose(1, 2)
+
+    liger_ops.LigerRopeFunction = _make_autograd_stub(_fake_rope_fwd)  # type: ignore[attr-defined]
     liger_ops.LigerCrossEntropyFunction = _make_autograd_stub(  # type: ignore[attr-defined]
         lambda ctx, _input, target, weight, ignore_index=-100: _input.sum()
     )
@@ -362,9 +376,25 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     liger_ops.LigerDytFunction = _make_autograd_stub(  # type: ignore[attr-defined]
         lambda ctx, x, alpha, gamma, beta: x
     )
-    liger_ops.LigerGroupNormFunction = _make_autograd_stub(  # type: ignore[attr-defined]
-        lambda ctx, X, weight, bias, num_groups, num_channels, eps: X
-    )
+    gn_seen: dict[str, int] = {}
+
+    def _fake_group_norm_fwd(
+        ctx: Any,
+        X: torch.Tensor,
+        affine_scaling_weight: torch.Tensor,
+        affine_shifting_bias: torch.Tensor,
+        num_channels: int,
+        num_groups: int,
+        eps: float,
+    ) -> torch.Tensor:
+        _ = (ctx, affine_scaling_weight, affine_shifting_bias, eps)
+        gn_seen["num_channels"] = num_channels
+        gn_seen["num_groups"] = num_groups
+        assert num_channels == X.shape[1], f"Expected num_channels={X.shape[1]}, got {num_channels}"
+        assert num_channels % num_groups == 0 and num_groups == 4
+        return X
+
+    liger_ops.LigerGroupNormFunction = _make_autograd_stub(_fake_group_norm_fwd)  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "liger_kernel", liger_pkg)
     monkeypatch.setitem(sys.modules, "liger_kernel.ops", liger_ops)
 
@@ -492,18 +522,26 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     assert isinstance(ce_out, torch.Tensor)
     assert ce.spec.target_setup is not None and "None" in ce.spec.target_setup
 
-    # 3. Verify LigerRopeFunction permits in-place mutation of q, k while fuzzing all contracts.
+    # 3. Verify LigerRopeFunction uses may_mutate=True so conditional in-place mutation passes.
     rope = next(t for t in liger_targets if t.name == "liger_kernel.LigerRopeFunction")
-    assert rope.spec.inputs[0].mutates is True and rope.spec.inputs[1].mutates is True
+    assert rope.spec.inputs[0].may_mutate is True and rope.spec.inputs[1].may_mutate is True
+    assert rope.spec.inputs[0].mutates is False and rope.spec.inputs[1].mutates is False
     assert rope.spec.inputs[0].allow_broadcast is False
     assert rope.spec.inputs[1].allow_broadcast is False
-    assert rope.spec.inputs[2].mutates is False and rope.spec.inputs[3].mutates is False
+    assert rope.spec.inputs[2].may_mutate is False and rope.spec.inputs[3].may_mutate is False
     rope_rep = assert_kernel_contracts(
         rope.fn,
         rope.spec,
         config=FuzzConfig(trials=14, seed=0, device="cpu"),
     )
     assert rope_rep.passed
+
+    # 4. Verify LigerGroupNormFunction passes (num_channels=x.shape[1], num_groups=4) in order.
+    gn = next(t for t in liger_targets if t.name == "liger_kernel.LigerGroupNormFunction")
+    gn_out = gn.fn(torch.randn(2, 16, 8), torch.ones(16), torch.zeros(16))
+    assert gn_out.shape == (2, 16, 8)
+    assert gn_seen == {"num_channels": 16, "num_groups": 4}
+    assert gn.spec.target_setup is not None and "x.shape[1], 4, 1e-6" in gn.spec.target_setup
 
     # Verify EVERY discovered liger + fla target emits valid standalone code with real imports!
     for target in [*liger_targets, *fla_targets]:
@@ -704,3 +742,85 @@ def test_sticky_cuda_hard_crash_recovers_reproducer_and_shape_stride_in_report(
     assert loaded_active is not None
     assert loaded_active[0] >= 4
     assert loaded_active[1].device == "cpu"
+
+
+def test_async_only_sticky_cuda_fault_is_never_masked_by_passing_blocking_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import torch.nn.functional as F
+
+    from kernelfuzz import DimSpec, KernelSpec, TensorSpec
+    from kernelfuzz.audit import AuditTarget, run_oss_audit
+
+    flaky_target = AuditTarget(
+        suite="torch",
+        name="fake.async_only_fault",
+        fn=F.silu,
+        spec=KernelSpec(
+            name="fake.async_only_fault",
+            inputs=(TensorSpec("x", ("M", "N")),),
+            dim_specs={"M": DimSpec("M", 1, 5), "N": DimSpec("N", 1, 5)},
+            target_import="torch.nn.functional:silu",
+        ),
+    )
+    monkeypatch.setattr(
+        "kernelfuzz.audit.discover_audit_targets",
+        lambda suites, device: ([flaky_target], []),
+    )
+
+    def fake_invoke_async_only(
+        *,
+        suite: str,
+        target_name: str,
+        device: str,
+        trials: int,
+        seed: int,
+        result_json: Path,
+        repro_dir: Path | None,
+        timeout: float,
+        blocking_cuda: bool = False,
+        active_trial_json: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (suite, target_name, device, trials, seed, repro_dir, timeout, active_trial_json)
+        if not blocking_cuda:
+            payload = {
+                "status": "FAIL",
+                "trials_run": 3,
+                "reason": "CUDA error: an illegal memory access was encountered",
+                "sticky_cuda_fault": True,
+                "repro_path": None,
+            }
+            result_json.write_text(json.dumps(payload), encoding="utf-8")
+            return subprocess.CompletedProcess(
+                args=[], returncode=1, stdout="", stderr="CUDA error: illegal memory access"
+            )
+        # Blocking retry unexpectedly passes (timing-dependent / async-only fault).
+        payload = {
+            "status": "PASS",
+            "trials_run": 5,
+            "reason": "All contracts passed",
+            "sticky_cuda_fault": False,
+        }
+        result_json.write_text(json.dumps(payload), encoding="utf-8")
+        return subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("kernelfuzz.audit._invoke_worker_subprocess", fake_invoke_async_only)
+
+    summary = run_oss_audit(
+        suites=("torch",),
+        device="cpu",
+        trials=5,
+        seed=0,
+        out_dir=tmp_path,
+        isolate_subprocesses=True,
+    )
+    assert summary.failed_count == 1
+    assert summary.passed_count == 0
+    entry = summary.entries[0]
+    assert entry.status == "FAIL"
+    assert entry.sticky_cuda_fault is True
+    assert "async-only sticky CUDA fault" in entry.reason
+    assert "CUDA_LAUNCH_BLOCKING=1 retry passed" in entry.reason

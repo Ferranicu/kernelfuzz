@@ -468,14 +468,14 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                                 "q",
                                 ("B", "H", "T", "D"),
                                 dtypes=dtypes,
-                                mutates=True,
+                                may_mutate=True,
                                 allow_broadcast=False,
                             ),
                             TensorSpec(
                                 "k",
                                 ("B", "H", "T", "D"),
                                 dtypes=dtypes,
-                                mutates=True,
+                                may_mutate=True,
                                 allow_broadcast=False,
                             ),
                             TensorSpec("cos", ("B", "T", "D"), dtypes=dtypes),
@@ -672,9 +672,29 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
         params = _introspect_params(gn_fn)
         pnames = [p.name.lower() for p in params] if params else []
         has_num_channels = "num_channels" in pnames
-        if has_num_channels:
+        channels_first = (
+            has_num_channels
+            and "num_groups" in pnames
+            and pnames.index("num_channels") < pnames.index("num_groups")
+        )
+        if channels_first:
 
-            def _gn_with_channels(
+            def _gn_channels_first(
+                x: torch.Tensor,
+                w: torch.Tensor,
+                b: torch.Tensor,
+                _f: Any = gn_fn,
+            ) -> Any:
+                return _f.apply(x, w, b, x.shape[1], 4, 1e-6)
+
+            gn_callable: Callable[..., Any] = _gn_channels_first
+            gn_setup = (
+                f"from {mod_name} import {attr_name}\n"
+                f"kernel_fn = lambda x, w, b: {attr_name}.apply(x, w, b, x.shape[1], 4, 1e-6)"
+            )
+        elif has_num_channels:
+
+            def _gn_groups_first(
                 x: torch.Tensor,
                 w: torch.Tensor,
                 b: torch.Tensor,
@@ -682,7 +702,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
             ) -> Any:
                 return _f.apply(x, w, b, 4, x.shape[1], 1e-6)
 
-            gn_callable: Callable[..., Any] = _gn_with_channels
+            gn_callable = _gn_groups_first
             gn_setup = (
                 f"from {mod_name} import {attr_name}\n"
                 f"kernel_fn = lambda x, w, b: {attr_name}.apply(x, w, b, 4, x.shape[1], 1e-6)"
@@ -1372,6 +1392,7 @@ def _audit_target_isolated(
         sticky = is_sticky_cuda_fault(output, rc)
 
     retried_blocking = False
+    async_only_fault = False
     if sticky:
         print(
             f"  -> sticky CUDA fault on {target.name}; retrying with CUDA_LAUNCH_BLOCKING=1...",
@@ -1379,12 +1400,22 @@ def _audit_target_isolated(
         )
         retried_blocking = True
         payload2, active_trial2, rc2, output2 = _run_once(blocking_cuda=True)
-        if payload2 is not None or active_trial2 is not None or output2:
+        retry_passed = payload2 is not None and payload2.get("status") == "PASS"
+        if retry_passed:
+            # Never silently mask an async-only sticky CUDA fault as PASS when
+            # CUDA_LAUNCH_BLOCKING=1 changes timing and avoids the fault.
+            async_only_fault = True
+        elif payload2 is not None or active_trial2 is not None or output2:
             payload, active_trial, rc, output = payload2, active_trial2, rc2, output2
 
     if payload is None:
         tail = "; ".join(output.splitlines()[-3:]) if output else f"exit code {rc}"
-        prefix = "[CUDA_LAUNCH_BLOCKING=1] crash" if retried_blocking else "Subprocess crash"
+        if async_only_fault:
+            prefix = "[async-only sticky CUDA fault; CUDA_LAUNCH_BLOCKING=1 retry passed] crash"
+        elif retried_blocking:
+            prefix = "[CUDA_LAUNCH_BLOCKING=1] crash"
+        else:
+            prefix = "Subprocess crash"
         if active_trial is not None:
             trial_num, crashed_case = active_trial
             geom_summary = _format_case_geometry(crashed_case)
@@ -1432,7 +1463,9 @@ def _audit_target_isolated(
     trials_run_val = payload.get("trials_run")
     trials_run = int(trials_run_val) if isinstance(trials_run_val, int) else None
     reason = str(payload.get("reason", ""))
-    if retried_blocking and status == "FAIL" and "CUDA_LAUNCH_BLOCKING=1" not in reason:
+    if async_only_fault and status == "FAIL":
+        reason = f"[async-only sticky CUDA fault; CUDA_LAUNCH_BLOCKING=1 retry passed] {reason}"
+    elif retried_blocking and status == "FAIL" and "CUDA_LAUNCH_BLOCKING=1" not in reason:
         reason = f"[CUDA_LAUNCH_BLOCKING=1] {reason}"
 
     repro_path_str = payload.get("repro_path")

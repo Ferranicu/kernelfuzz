@@ -87,7 +87,12 @@ def _pick_layout(
         choices = [LayoutKind.SLICE_OFFSET, LayoutKind.NON_UNIT_LAST_STRIDE]
         if ndim >= 2:
             choices.extend([LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED])
-        if spec.allow_broadcast and not spec.mutates and any(d > 1 for d in shape):
+        if (
+            spec.allow_broadcast
+            and not spec.mutates
+            and not spec.may_mutate
+            and any(d > 1 for d in shape)
+        ):
             choices.append(LayoutKind.BROADCAST_ZERO_STRIDE)
         if spec.allow_overlapping and ndim >= 2 and shape[-1] > 1:
             choices.append(LayoutKind.OVERLAPPING_STRIDE)
@@ -249,7 +254,9 @@ def generate_fuzz_case(
         alias_mode = "same"
         if contract == ContractKind.ALIASING and idx > 0 and not kernel_spec.inplace:
             for prev_idx in range(idx):
-                if t_spec.mutates and kernel_spec.inputs[prev_idx].mutates:
+                if (t_spec.mutates or t_spec.may_mutate) and (
+                    kernel_spec.inputs[prev_idx].mutates or kernel_spec.inputs[prev_idx].may_mutate
+                ):
                     continue
                 prev = tensor_cases[prev_idx]
                 if prev.dtype == dtype_to_name(dt) and prev.shape == t_shape:

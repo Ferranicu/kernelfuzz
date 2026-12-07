@@ -129,6 +129,7 @@ class TensorSpec:
     allow_overlapping: bool = False
     allow_zero_length: bool = True
     mutates: bool = False
+    may_mutate: bool = False
     value_range: tuple[float, float] | None = None
     allow_extremes: bool = True
     min_val: float | None = None

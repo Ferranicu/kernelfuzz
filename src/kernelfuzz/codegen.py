@@ -643,6 +643,10 @@ def emit_standalone_reproducer(
     lines.append("if device.type == 'cuda': torch.cuda.synchronize()")
     lines.extend(_emit_tuple_check_lines(rtol, atol, kind.value))
     lines.append("_check(actual, expected)")
+    mutated_indices = [i for i, t_spec in enumerate(spec.inputs) if spec.inplace or t_spec.mutates]
+    for i in mutated_indices:
+        if i < len(arg_vars):
+            lines.append(f"_check({arg_vars[i]}, {ref_vars[i]})")
     return "\n".join(lines) + "\n"
 
 
