@@ -359,7 +359,10 @@ def _build_deterministic_schedule(
             if base.tensors and spec.inputs[0].allow_non_contiguous:
                 t0 = base.tensors[0]
                 if layout == LayoutKind.BROADCAST_ZERO_STRIDE and not (
-                    spec.inputs[0].allow_broadcast and any(d > 1 for d in t0.shape)
+                    spec.inputs[0].allow_broadcast
+                    and not spec.inputs[0].mutates
+                    and not spec.inplace
+                    and any(d > 1 for d in t0.shape)
                 ):
                     continue
                 if layout in (LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED) and len(t0.shape) < 2:

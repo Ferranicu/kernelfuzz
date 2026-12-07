@@ -87,7 +87,7 @@ def _pick_layout(
         choices = [LayoutKind.SLICE_OFFSET, LayoutKind.NON_UNIT_LAST_STRIDE]
         if ndim >= 2:
             choices.extend([LayoutKind.STRIDED_GAP, LayoutKind.TRANSPOSED])
-        if spec.allow_broadcast and any(d > 1 for d in shape):
+        if spec.allow_broadcast and not spec.mutates and any(d > 1 for d in shape):
             choices.append(LayoutKind.BROADCAST_ZERO_STRIDE)
         if spec.allow_overlapping and ndim >= 2 and shape[-1] > 1:
             choices.append(LayoutKind.OVERLAPPING_STRIDE)

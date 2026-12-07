@@ -260,7 +260,8 @@ def emit_standalone_reproducer(
                     f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
                     "g2 = torch.Generator().manual_seed(0x5F3759DF)",
                     "in2 = tuple((t * -0.5 + (torch.randn(t.shape, generator=g2) * 0.75 + 1.25)"
-                    ".to(t.dtype, device)).to(t.dtype) if t.numel() else t.clone() for t in in1)",
+                    ".to(device=device, dtype=t.dtype)).to(t.dtype) if t.numel() else t.clone() "
+                    "for t in in1)",
                     "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
                     f"eager1 = kernel_fn(*e1_in{kw_str}).clone()",
                     f"eager2 = kernel_fn(*e2_in{kw_str}).clone()",
@@ -290,7 +291,8 @@ def emit_standalone_reproducer(
                     f"in1 = ({args_s},)" if len(arg_vars) == 1 else f"in1 = ({args_s})",
                     "g2 = torch.Generator().manual_seed(0x5F3759DF)",
                     "in2 = tuple((t * -0.5 + (torch.randn(t.shape, generator=g2) * 0.75 + 1.25)"
-                    ".to(t.dtype, device)).to(t.dtype) if t.numel() else t.clone() for t in in1)",
+                    ".to(device=device, dtype=t.dtype)).to(t.dtype) if t.numel() else t.clone() "
+                    "for t in in1)",
                     "e1_in, e2_in = tuple(t.clone() for t in in1), tuple(t.clone() for t in in2)",
                     f"eager1 = kernel_fn(*e1_in{kw_str}).clone()",
                     f"eager2 = kernel_fn(*e2_in{kw_str}).clone()",
@@ -422,6 +424,7 @@ def emit_standalone_reproducer(
             arg_vars.append(v)
         args_s = ", ".join(arg_vars)
         lines.append("")
+        lines.append(f"assert {arg_vars[0]}.shape == {case.tensors[0].shape!r}")
         lines.append(f"_ = kernel_fn({args_s}{kw_str})")
         lines.append("if device.type == 'cuda':")
         lines.append("    torch.cuda.synchronize()")
