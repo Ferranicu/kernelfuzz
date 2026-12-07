@@ -105,53 +105,84 @@ def register_ephemeral_workspace(tensor: torch.Tensor) -> None:
         session.register_ephemeral(tensor)
 
 
+# PyTorch CUDACachingAllocator partitions allocations into a Small Pool (< 1 MB,
+# carved from 2 MB slabs that `empty_cache()` cannot unmap while any sibling small
+# tensor lives in the slab) and a Large Pool (>= 1 MB). Both pools must be sprayed
+# with 0xFF bytes (which is NaN for fp16/bf16/fp32/fp64 and -1/255 for integers) so
+# freed workspaces of any size are reclaimed and poisoned before replay.
+SMALL_POOL_POISON_PLAN: tuple[tuple[int, int], ...] = (
+    (4 * 1024, 64),  # 256 KB
+    (16 * 1024, 32),  # 512 KB
+    (64 * 1024, 32),  # 2 MB
+    (256 * 1024, 12),  # 3 MB
+    (512 * 1024, 8),  # 4 MB
+)
+LARGE_POOL_POISON_PLAN: tuple[tuple[int, int], ...] = (
+    (2 * 1024 * 1024, 2),  # 4 MB
+    (8 * 1024 * 1024, 2),  # 16 MB
+)
+_CPU_POISON_PLAN: tuple[tuple[int, int], ...] = (
+    (4 * 1024, 4),
+    (16 * 1024, 2),
+)
+
+
+def _spray_pool_poison(
+    device: torch.device,
+    plan: tuple[tuple[int, int], ...],
+) -> list[torch.Tensor]:
+    """Allocate byte blocks per ``plan`` and fill every byte with ``0xFF``."""
+    holders: list[torch.Tensor] = []
+    for nbytes, count in plan:
+        for _ in range(count):
+            buf = torch.empty(nbytes, dtype=torch.uint8, device=device)
+            buf.fill_(0xFF)
+            holders.append(buf)
+    return holders
+
+
 def _churn_and_poison_allocator(
     device: torch.device,
     *,
-    size_hints: tuple[int, ...] = (1024, 16384, 262144, 1048576),
+    stream: Any | None = None,
     session: GraphCaptureSession | None = None,
-) -> list[torch.Tensor]:
-    """Trigger allocator churn, ``empty_cache()``, and allocate NaN/sentinel poison buffers.
+) -> None:
+    """Trigger allocator churn, ``empty_cache()``, and spray-poison Small + Large pools.
 
-    Returns the live poison tensors so callers keep them alive during graph replay
-    (preventing the allocator from immediately reclaiming the poisoned memory).
+    On CUDA, PyTorch's ``CUDACachingAllocator`` segregates blocks by pool size
+    (Small Pool ``< 1 MB`` in 2 MB slabs vs Large Pool ``>= 1 MB``) AND by allocating
+    stream. We therefore spray and ``fill_(0xFF)`` both pools on both the capture
+    stream (when provided) and the default stream, synchronize, release all poison
+    buffers, and call ``empty_cache()`` again before graph replay.
     """
     # 1. Poison any tracked ephemeral workspaces (CPU simulation parity).
     if session is not None:
         session.poison_ephemerals()
 
-    # 2. First poison wave BEFORE empty_cache(): immediately claims and overwrites freed
-    # caching-allocator blocks at their existing virtual addresses (safe & reliable on CUDA).
     gc.collect()
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.synchronize(device)
-
-    pre_poison: list[torch.Tensor] = []
-    for n in size_hints:
-        t = torch.empty(n, dtype=torch.float32, device=device)
-        fill_canary_pattern(t)
-        pre_poison.append(t)
-    del pre_poison
-    gc.collect()
-
-    # 3. Release unused cached blocks via empty_cache(), then allocate live NaN/sentinel
-    # poison buffers across multiple block sizes to overwrite recycled pages.
-    if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-    poison_holders: list[torch.Tensor] = []
-    for n in size_hints:
-        p32 = torch.empty(n, dtype=torch.float32, device=device)
-        fill_canary_pattern(p32)
-        poison_holders.append(p32)
+        streams_to_poison: list[Any | None] = [stream, None] if stream is not None else [None]
+        for target_stream in streams_to_poison:
+            holders: list[torch.Tensor] = []
+            if target_stream is not None:
+                with torch.cuda.stream(target_stream):
+                    holders.extend(_spray_pool_poison(device, SMALL_POOL_POISON_PLAN))
+                    holders.extend(_spray_pool_poison(device, LARGE_POOL_POISON_PLAN))
+            else:
+                holders.extend(_spray_pool_poison(device, SMALL_POOL_POISON_PLAN))
+                holders.extend(_spray_pool_poison(device, LARGE_POOL_POISON_PLAN))
+            torch.cuda.synchronize(device)
+            del holders
+            gc.collect()
+            torch.cuda.empty_cache()
+        return
 
-        p16 = torch.empty(n, dtype=torch.float16, device=device)
-        fill_canary_pattern(p16)
-        poison_holders.append(p16)
-
-    if device.type == "cuda" and torch.cuda.is_available():
-        torch.cuda.synchronize(device)
-    return poison_holders
+    cpu_holders = _spray_pool_poison(device, _CPU_POISON_PLAN)
+    del cpu_holders
+    gc.collect()
 
 
 def _make_next_inputs(
@@ -254,64 +285,59 @@ def _check_cuda_graph_gpu(
             message=f"CUDA Graph capture failed: {type(exc).__name__}: {msg}",
         )
 
-    # Allocator churn + empty_cache() + poison allocations BEFORE replay (sglang#50149 pattern).
-    poison_holders = _churn_and_poison_allocator(device)
+    # Allocator churn + empty_cache() + Small/Large pool 0xFF poison BEFORE replay.
+    _churn_and_poison_allocator(device, stream=stream)
 
-    try:
-        # Replay 1 with capture input values.
-        for s_in, src in zip(static_inputs, inputs_1, strict=True):
-            s_in.copy_(src)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        replay_1 = _clone_outputs_detached(static_out)
+    # Replay 1 with capture input values.
+    for s_in, src in zip(static_inputs, inputs_1, strict=True):
+        s_in.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    replay_1 = _clone_outputs_detached(static_out)
 
-        cmp1: ComparisonResult = compare_outputs(
-            replay_1,
-            eager_1,
-            rtol=rtol,
-            atol=atol,
-            mismatch_kind=FailureKind.GRAPH_STALE_POINTER,
+    cmp1: ComparisonResult = compare_outputs(
+        replay_1,
+        eager_1,
+        rtol=rtol,
+        atol=atol,
+        mismatch_kind=FailureKind.GRAPH_STALE_POINTER,
+    )
+    if not cmp1.passed:
+        return GraphCheckResult(
+            passed=False,
+            failure_kind=(
+                FailureKind.GRAPH_STALE_POINTER
+                if cmp1.failure_kind
+                in (FailureKind.NAN_INF_MISMATCH, FailureKind.GRAPH_STALE_POINTER)
+                else FailureKind.GRAPH_REPLAY_MISMATCH
+            ),
+            message=(f"CUDA Graph replay 1 diverged after allocator churn/poison: {cmp1.message}"),
+            max_abs_err=cmp1.max_abs_err,
+            max_rel_err=cmp1.max_rel_err,
         )
-        if not cmp1.passed:
-            return GraphCheckResult(
-                passed=False,
-                failure_kind=(
-                    FailureKind.GRAPH_STALE_POINTER
-                    if cmp1.failure_kind
-                    in (FailureKind.NAN_INF_MISMATCH, FailureKind.GRAPH_STALE_POINTER)
-                    else FailureKind.GRAPH_REPLAY_MISMATCH
-                ),
-                message=(
-                    f"CUDA Graph replay 1 diverged after allocator churn/poison: {cmp1.message}"
-                ),
-                max_abs_err=cmp1.max_abs_err,
-                max_rel_err=cmp1.max_rel_err,
-            )
 
-        # Replay 2 with updated static input buffers (catches cached capture outputs).
-        for s_in, src in zip(static_inputs, inputs_2, strict=True):
-            s_in.copy_(src)
-        graph.replay()
-        torch.cuda.synchronize(device)
-        replay_2 = _clone_outputs_detached(static_out)
+    # Replay 2 with updated static input buffers (catches cached capture outputs).
+    for s_in, src in zip(static_inputs, inputs_2, strict=True):
+        s_in.copy_(src)
+    graph.replay()
+    torch.cuda.synchronize(device)
+    replay_2 = _clone_outputs_detached(static_out)
 
-        cmp2 = compare_outputs(
-            replay_2,
-            eager_2,
-            rtol=rtol,
-            atol=atol,
-            mismatch_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
+    cmp2 = compare_outputs(
+        replay_2,
+        eager_2,
+        rtol=rtol,
+        atol=atol,
+        mismatch_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
+    )
+    if not cmp2.passed:
+        return GraphCheckResult(
+            passed=False,
+            failure_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
+            message=(f"CUDA Graph replay 2 diverged after static input update: {cmp2.message}"),
+            max_abs_err=cmp2.max_abs_err,
+            max_rel_err=cmp2.max_rel_err,
         )
-        if not cmp2.passed:
-            return GraphCheckResult(
-                passed=False,
-                failure_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
-                message=(f"CUDA Graph replay 2 diverged after static input update: {cmp2.message}"),
-                max_abs_err=cmp2.max_abs_err,
-                max_rel_err=cmp2.max_rel_err,
-            )
-    finally:
-        del poison_holders
 
     return GraphCheckResult(passed=True)
 
@@ -360,64 +386,59 @@ def _check_cuda_graph_cpu(
             session.capturing = False
 
         # Allocator churn + poison ephemeral workspaces before replay.
-        poison_holders = _churn_and_poison_allocator(
-            device, size_hints=(1024, 16384, 65536), session=session
+        _churn_and_poison_allocator(device, session=session)
+
+        # Replay 1 with capture input values.
+        for s_in, src in zip(static_inputs, inputs_1, strict=True):
+            s_in.copy_(src)
+        replay_out_1 = (
+            session.replay_hook()
+            if session.replay_hook is not None
+            else fn(*static_inputs, **kwargs)
         )
+        replay_1 = _clone_outputs_detached(replay_out_1)
 
-        try:
-            # Replay 1 with capture input values.
-            for s_in, src in zip(static_inputs, inputs_1, strict=True):
-                s_in.copy_(src)
-            replay_out_1 = (
-                session.replay_hook()
-                if session.replay_hook is not None
-                else fn(*static_inputs, **kwargs)
+        cmp1 = compare_outputs(
+            replay_1,
+            eager_1,
+            rtol=rtol,
+            atol=atol,
+            mismatch_kind=FailureKind.GRAPH_STALE_POINTER,
+        )
+        if not cmp1.passed:
+            return GraphCheckResult(
+                passed=False,
+                failure_kind=FailureKind.GRAPH_STALE_POINTER,
+                message=f"Graph replay 1 diverged after allocator churn/poison: {cmp1.message}",
+                max_abs_err=cmp1.max_abs_err,
+                max_rel_err=cmp1.max_rel_err,
             )
-            replay_1 = _clone_outputs_detached(replay_out_1)
 
-            cmp1 = compare_outputs(
-                replay_1,
-                eager_1,
-                rtol=rtol,
-                atol=atol,
-                mismatch_kind=FailureKind.GRAPH_STALE_POINTER,
-            )
-            if not cmp1.passed:
-                return GraphCheckResult(
-                    passed=False,
-                    failure_kind=FailureKind.GRAPH_STALE_POINTER,
-                    message=f"Graph replay 1 diverged after allocator churn/poison: {cmp1.message}",
-                    max_abs_err=cmp1.max_abs_err,
-                    max_rel_err=cmp1.max_rel_err,
-                )
+        # Replay 2 with updated static input buffers.
+        for s_in, src in zip(static_inputs, inputs_2, strict=True):
+            s_in.copy_(src)
+        replay_out_2 = (
+            session.replay_hook()
+            if session.replay_hook is not None
+            else fn(*static_inputs, **kwargs)
+        )
+        replay_2 = _clone_outputs_detached(replay_out_2)
 
-            # Replay 2 with updated static input buffers.
-            for s_in, src in zip(static_inputs, inputs_2, strict=True):
-                s_in.copy_(src)
-            replay_out_2 = (
-                session.replay_hook()
-                if session.replay_hook is not None
-                else fn(*static_inputs, **kwargs)
+        cmp2 = compare_outputs(
+            replay_2,
+            eager_2,
+            rtol=rtol,
+            atol=atol,
+            mismatch_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
+        )
+        if not cmp2.passed:
+            return GraphCheckResult(
+                passed=False,
+                failure_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
+                message=f"Graph replay 2 diverged after static input update: {cmp2.message}",
+                max_abs_err=cmp2.max_abs_err,
+                max_rel_err=cmp2.max_rel_err,
             )
-            replay_2 = _clone_outputs_detached(replay_out_2)
-
-            cmp2 = compare_outputs(
-                replay_2,
-                eager_2,
-                rtol=rtol,
-                atol=atol,
-                mismatch_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
-            )
-            if not cmp2.passed:
-                return GraphCheckResult(
-                    passed=False,
-                    failure_kind=FailureKind.GRAPH_REPLAY_MISMATCH,
-                    message=f"Graph replay 2 diverged after static input update: {cmp2.message}",
-                    max_abs_err=cmp2.max_abs_err,
-                    max_rel_err=cmp2.max_rel_err,
-                )
-        finally:
-            del poison_holders
     finally:
         _GRAPH_STATE.session = prev_session
 
@@ -434,7 +455,7 @@ def run_graph_contract(
     atol: float | None = None,
 ) -> GraphCheckResult:
     """Run the full CUDA-Graph capture, allocator churn + poison, and 2-step replay contract."""
-    if not inputs:
+    if not inputs or any(t.numel() == 0 for t in inputs):
         return GraphCheckResult(passed=True)
 
     inputs_1 = tuple(t.detach().contiguous().clone() for t in inputs)

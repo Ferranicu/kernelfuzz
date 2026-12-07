@@ -393,13 +393,22 @@ def emit_standalone_reproducer(
         if case.device.startswith("cuda"):
             lines.extend(
                 [
-                    "graph = torch.cuda.CUDAGraph()",
-                    f"with torch.cuda.graph(graph): sout = kernel_fn(*static{kw_str})",
+                    "s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())",
+                    f"with torch.cuda.stream(s): _ = kernel_fn(*static{kw_str})",
+                    "torch.cuda.synchronize(); graph = torch.cuda.CUDAGraph()",
+                    f"with torch.cuda.graph(graph, stream=s): sout = kernel_fn(*static{kw_str})",
                     "gc.collect(); torch.cuda.empty_cache()",
-                    "poison = [torch.full((65536,), float('nan'), device=device) for _ in (0, 1)]",
-                    "for s, src in zip(static, in1): s.copy_(src)",
+                    "plan = ((4096,32),(16384,32),(65536,32),(262144,8),"
+                    "(524288,8),(2097152,2),(8388608,2))",
+                    "for st in (s, None):",
+                    "    ctx = torch.cuda.stream(st) if st is not None else "
+                    "torch.cuda.stream(torch.cuda.current_stream())",
+                    "    with ctx: _p = [torch.empty(n, dtype=torch.uint8, device=device)"
+                    ".fill_(0xFF) for n, c in plan for _ in range(c)]",
+                    "    torch.cuda.synchronize(); del _p; gc.collect(); torch.cuda.empty_cache()",
+                    "for s_in, src in zip(static, in1): s_in.copy_(src)",
                     "graph.replay(); r1 = _cl(sout)",
-                    "for s, src in zip(static, in2): s.copy_(src)",
+                    "for s_in, src in zip(static, in2): s_in.copy_(src)",
                     "graph.replay(); torch.cuda.synchronize(); r2 = _cl(sout)",
                 ]
             )

@@ -7,6 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from kernelfuzz.graph import (
+    LARGE_POOL_POISON_PLAN,
+    SMALL_POOL_POISON_PLAN,
+    _churn_and_poison_allocator,
     current_graph_session,
     is_graph_capturing,
     register_ephemeral_workspace,
@@ -96,3 +99,59 @@ def test_graph_contract_catches_capture_sync() -> None:
     res = run_graph_contract(buggy_sync_op, (x,), {}, seed=3)
     assert not res.passed
     assert res.failure_kind == FailureKind.HIDDEN_HOST_SYNC
+
+
+def test_graph_contract_skips_zero_numel_inputs() -> None:
+    calls = 0
+
+    def never_called(x: torch.Tensor) -> torch.Tensor:
+        nonlocal calls
+        calls += 1
+        return x * 2.0
+
+    empty = torch.empty((0, 8), dtype=torch.float32)
+    res = run_graph_contract(never_called, (empty,), {}, seed=0)
+    assert res.passed
+    assert calls == 0
+
+
+def test_cuda_poison_plan_covers_small_and_large_pools_with_0xff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    small_sizes = {sz for sz, _ in SMALL_POOL_POISON_PLAN}
+    large_sizes = {sz for sz, _ in LARGE_POOL_POISON_PLAN}
+    assert {4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024, 512 * 1024}.issubset(small_sizes)
+    assert {2 * 1024 * 1024, 8 * 1024 * 1024}.issubset(large_sizes)
+    assert sum(sz * cnt for sz, cnt in SMALL_POOL_POISON_PLAN) >= 4 * 1024 * 1024
+
+    events: list[tuple[str, object]] = []
+
+    def fake_spray(dev: torch.device, plan: tuple[tuple[int, int], ...]) -> list[torch.Tensor]:
+        _ = dev
+        events.append(("spray", tuple(sz for sz, _ in plan)))
+        buf = torch.empty(16, dtype=torch.uint8)
+        buf.fill_(0xFF)
+        assert bool((buf == 0xFF).all().item())
+        return [buf]
+
+    def fake_stream_ctx(st: object) -> object:
+        events.append(("stream", st))
+        return nullcontext()
+
+    monkeypatch.setattr("kernelfuzz.graph._spray_pool_poison", fake_spray)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _d=None: events.append(("sync", None)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append(("empty_cache", None)))
+    monkeypatch.setattr(torch.cuda, "stream", fake_stream_ctx)
+
+    fake_stream = object()
+    _churn_and_poison_allocator(torch.device("cuda", 0), stream=fake_stream)
+
+    assert events[0] == ("sync", None)
+    assert events[1] == ("empty_cache", None)
+    assert ("stream", fake_stream) in events
+    spray_events = [payload for kind, payload in events if kind == "spray"]
+    assert len(spray_events) == 4  # Small+Large on capture stream, Small+Large on default stream
+    assert events[-1] == ("empty_cache", None)

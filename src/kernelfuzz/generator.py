@@ -175,11 +175,17 @@ def generate_fuzz_case(
                 dim_entry, allow_zero_default=(allow_zero_length and t_spec.allow_zero_length)
             )
             if d_spec.symbol not in dim_values:
-                # For precision stability or aliasing we want non-empty tensors most of the time.
+                # For precision stability, aliasing, or CUDA Graph capture, avoid empty tensors
+                # (empty inputs launch zero CUDA kernels and trigger empty-graph warnings).
                 can_zero = (
                     allow_zero_length
                     and t_spec.allow_zero_length
-                    and contract not in (ContractKind.PRECISION_STABILITY, ContractKind.ALIASING)
+                    and contract
+                    not in (
+                        ContractKind.PRECISION_STABILITY,
+                        ContractKind.ALIASING,
+                        ContractKind.CUDA_GRAPH,
+                    )
                 )
                 dim_values[d_spec.symbol] = _pick_dim_size(rng, d_spec, allow_zero=can_zero)
             shape.append(dim_values[d_spec.symbol])
