@@ -41,9 +41,11 @@ _STICKY_CUDA_MARKERS: tuple[str, ...] = (
 
 def is_sticky_cuda_fault(text: str, returncode: int = 0) -> bool:
     """Return True if ``text`` or ``returncode`` indicates a sticky/fatal CUDA context fault."""
+    low = text.lower()
+    if "timed out after" in low:
+        return False
     if returncode < 0:
         return True
-    low = text.lower()
     return any(marker in low for marker in _STICKY_CUDA_MARKERS)
 
 

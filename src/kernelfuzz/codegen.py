@@ -723,15 +723,35 @@ def run_reproducer_subprocess(
     with tempfile.TemporaryDirectory(prefix="kernelfuzz_repro_") as tmpdir:
         repro_path = Path(tmpdir) / "repro.py"
         repro_path.write_text(source, encoding="utf-8")
-        proc = subprocess.run(
-            [sys.executable, str(repro_path)],
-            cwd=cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(repro_path)],
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_txt = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            err_txt = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            timeout_msg = f"TimeoutExpired: reproducer timed out after {timeout:.1f}s"
+            combined_err = f"{err_txt}\n{timeout_msg}".strip() if err_txt else timeout_msg
+            return SubprocessReproResult(
+                returncode=124,
+                stdout=out_txt,
+                stderr=combined_err,
+                line_count=line_count,
+            )
     return SubprocessReproResult(
         returncode=proc.returncode,
         stdout=proc.stdout,

@@ -38,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--targets", type=str, default="torch,liger,fla")
     parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--target-timeout", type=float, default=900.0)
     parser.add_argument(
         "--skip-pytest",
         action="store_true",
@@ -87,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         out_dir=out_dir,
         gpu_pytest_summary=gpu_summary,
+        target_timeout=args.target_timeout,
     )
     print(render_markdown_report(summary), flush=True)
     print(f"Report written to: {summary.report_path}", flush=True)

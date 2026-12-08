@@ -1261,8 +1261,10 @@ def _audit_target_in_process(
         repro_path = out_dir / _safe_repro_filename(target.name)
         assert_zero_kernelfuzz_imports(report.reproducer_code)
         repro_path.write_text(report.reproducer_code, encoding="utf-8")
+        repro_timeout = 120.0 if device.startswith("cuda") else 30.0
         sub = run_reproducer_subprocess(
             report.reproducer_code,
+            timeout=repro_timeout,
             cwd=Path.cwd(),
             extra_env={"CUDA_LAUNCH_BLOCKING": "1"} if sticky else None,
         )
@@ -1353,7 +1355,7 @@ def _audit_target_isolated(
 
     def _run_once(
         blocking_cuda: bool,
-    ) -> tuple[dict[str, Any] | None, tuple[int, FuzzCase] | None, int, str]:
+    ) -> tuple[dict[str, Any] | None, tuple[int, FuzzCase] | None, int, str, bool]:
         with tempfile.TemporaryDirectory(prefix="kernelfuzz_audit_") as tmpdir:
             res_json = Path(tmpdir) / "result.json"
             active_json = Path(tmpdir) / "active_trial.json"
@@ -1372,7 +1374,7 @@ def _audit_target_isolated(
                 )
             except subprocess.TimeoutExpired:
                 active = _load_active_trial_json(active_json)
-                return None, active, -1, f"Timed out after {timeout:.0f}s"
+                return None, active, 124, f"Timed out after {timeout:.0f}s", True
 
             payload: dict[str, Any] | None = None
             if res_json.exists():
@@ -1384,11 +1386,15 @@ def _audit_target_isolated(
                     payload = None
             active = _load_active_trial_json(active_json)
             combined = (proc.stderr or "") + ("\n" + proc.stdout if proc.stdout else "")
-            return payload, active, proc.returncode, combined.strip()
+            return payload, active, proc.returncode, combined.strip(), False
 
-    payload, active_trial, rc, output = _run_once(blocking_cuda=False)
-    sticky = bool(payload.get("sticky_cuda_fault")) if payload is not None else False
-    if not sticky:
+    payload, active_trial, rc, output, timed_out = _run_once(blocking_cuda=False)
+    sticky = (
+        False
+        if timed_out
+        else (bool(payload.get("sticky_cuda_fault")) if payload is not None else False)
+    )
+    if not timed_out and not sticky:
         sticky = is_sticky_cuda_fault(output, rc)
 
     retried_blocking = False
@@ -1399,18 +1405,28 @@ def _audit_target_isolated(
             flush=True,
         )
         retried_blocking = True
-        payload2, active_trial2, rc2, output2 = _run_once(blocking_cuda=True)
+        payload2, active_trial2, rc2, output2, timed_out2 = _run_once(blocking_cuda=True)
         retry_passed = payload2 is not None and payload2.get("status") == "PASS"
         if retry_passed:
             # Never silently mask an async-only sticky CUDA fault as PASS when
             # CUDA_LAUNCH_BLOCKING=1 changes timing and avoids the fault.
             async_only_fault = True
         elif payload2 is not None or active_trial2 is not None or output2:
-            payload, active_trial, rc, output = payload2, active_trial2, rc2, output2
+            payload, active_trial, rc, output, timed_out = (
+                payload2,
+                active_trial2,
+                rc2,
+                output2,
+                timed_out2,
+            )
+
+    repro_timeout = 120.0 if device.startswith("cuda") else 30.0
 
     if payload is None:
         tail = "; ".join(output.splitlines()[-3:]) if output else f"exit code {rc}"
-        if async_only_fault:
+        if timed_out:
+            prefix = "Subprocess timeout"
+        elif async_only_fault:
             prefix = "[async-only sticky CUDA fault; CUDA_LAUNCH_BLOCKING=1 retry passed] crash"
         elif retried_blocking:
             prefix = "[CUDA_LAUNCH_BLOCKING=1] crash"
@@ -1419,6 +1435,15 @@ def _audit_target_isolated(
         if active_trial is not None:
             trial_num, crashed_case = active_trial
             geom_summary = _format_case_geometry(crashed_case)
+            if timed_out:
+                return AuditEntry(
+                    suite=target.suite,
+                    name=target.name,
+                    status="FAIL",
+                    reason=f"{prefix} (exit={rc}, trial={trial_num}; {geom_summary}): {tail[:120]}",
+                    trials_run=trial_num,
+                    sticky_cuda_fault=False,
+                )
             synthetic_failure = FailureRecord(
                 kernel_name=target.name,
                 contract=crashed_case.contract,
@@ -1435,6 +1460,7 @@ def _audit_target_isolated(
                 crash_repro_path.write_text(repro_code, encoding="utf-8")
                 sub = run_reproducer_subprocess(
                     repro_code,
+                    timeout=repro_timeout,
                     cwd=Path.cwd(),
                     extra_env={"CUDA_LAUNCH_BLOCKING": "1"}
                     if (sticky or retried_blocking)
@@ -1476,6 +1502,7 @@ def _audit_target_isolated(
         assert_zero_kernelfuzz_imports(repro_source)
         sub = run_reproducer_subprocess(
             repro_source,
+            timeout=repro_timeout,
             cwd=Path.cwd(),
             extra_env={"CUDA_LAUNCH_BLOCKING": "1"} if sticky else None,
         )
@@ -1502,7 +1529,7 @@ def run_oss_audit(
     out_dir: Path | None = None,
     gpu_pytest_summary: str | None = None,
     isolate_subprocesses: bool = True,
-    target_timeout: float = 300.0,
+    target_timeout: float = 900.0,
 ) -> AuditSummary:
     """Run fuzz audits across selected installed OSS kernel suites and save report/reproducers."""
     env = collect_environment_info()

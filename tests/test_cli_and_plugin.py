@@ -824,3 +824,75 @@ def test_async_only_sticky_cuda_fault_is_never_masked_by_passing_blocking_retry(
     assert entry.sticky_cuda_fault is True
     assert "async-only sticky CUDA fault" in entry.reason
     assert "CUDA_LAUNCH_BLOCKING=1 retry passed" in entry.reason
+
+
+def test_worker_timeout_not_sticky_and_repro_timeout_does_not_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch.nn.functional as F
+
+    from kernelfuzz import DimSpec, KernelSpec, TensorSpec, run_reproducer_subprocess
+    from kernelfuzz.audit import AuditTarget, run_oss_audit
+    from kernelfuzz.runner import is_sticky_cuda_fault
+
+    assert not is_sticky_cuda_fault("Timed out after 300s", -1)
+
+    sub_timeout = run_reproducer_subprocess("import time\ntime.sleep(5)\n", timeout=0.2)
+    assert sub_timeout.returncode == 124
+    assert not sub_timeout.failed_as_expected
+    assert "TimeoutExpired" in sub_timeout.stderr
+
+    slow_target = AuditTarget(
+        suite="torch",
+        name="fake.slow_compile_op",
+        fn=F.silu,
+        spec=KernelSpec(
+            name="fake.slow_compile_op",
+            inputs=(TensorSpec("x", ("M", "N")),),
+            dim_specs={"M": DimSpec("M", 1, 5), "N": DimSpec("N", 1, 5)},
+            target_import="torch.nn.functional:silu",
+        ),
+    )
+    monkeypatch.setattr(
+        "kernelfuzz.audit.discover_audit_targets",
+        lambda suites, device: ([slow_target], []),
+    )
+
+    calls: list[bool] = []
+
+    def fake_invoke_timeout(
+        *,
+        suite: str,
+        target_name: str,
+        device: str,
+        trials: int,
+        seed: int,
+        result_json: Path,
+        repro_dir: Path | None,
+        timeout: float,
+        blocking_cuda: bool = False,
+        active_trial_json: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = (suite, target_name, device, trials, seed, result_json, repro_dir, active_trial_json)
+        calls.append(blocking_cuda)
+        raise subprocess.TimeoutExpired(cmd=["python"], timeout=timeout)
+
+    monkeypatch.setattr("kernelfuzz.audit._invoke_worker_subprocess", fake_invoke_timeout)
+
+    summary = run_oss_audit(
+        suites=("torch",),
+        device="cpu",
+        trials=5,
+        seed=0,
+        out_dir=tmp_path,
+        isolate_subprocesses=True,
+        target_timeout=10.0,
+    )
+    # Must NOT retry with CUDA_LAUNCH_BLOCKING=1 after a timeout.
+    assert calls == [False]
+    assert summary.failed_count == 1
+    entry = summary.entries[0]
+    assert entry.sticky_cuda_fault is False
+    assert "Subprocess timeout" in entry.reason
+    assert entry.repro_path is None
