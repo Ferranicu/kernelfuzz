@@ -1,20 +1,20 @@
 # kernelfuzz
 
-Self-differential GPU kernel & CUDA-Graph contract fuzzer for PyTorch, Triton, and CUDA kernels — **zero reference implementation required**.
+Self-differential GPU kernel and CUDA-Graph contract fuzzer for PyTorch, Triton, and CUDA kernels, with **zero reference implementation required**.
 
-Drop `kernelfuzz` into CI to catch silent stride/offset/broadcast misreads, out-of-slice parent-buffer writes, storage aliasing bugs, FP16/BF16 accumulation overflows, CUDA-Graph stale pointers, and hidden host synchronizations — and automatically shrink every hit into a 20–40 line standalone Python reproducer with zero `kernelfuzz` imports.
+Drop `kernelfuzz` into CI to catch silent stride/offset/broadcast misreads, out-of-slice parent-buffer writes, storage aliasing bugs, FP16/BF16 accumulation overflows, CUDA-Graph stale pointers, and hidden host synchronizations. Every failure is automatically shrunk into a standalone Python reproducer with zero `kernelfuzz` imports.
 
-## Contracts Checked (Zero Reference Implementation Required)
+## Contracts Checked
 
 | Contract | Bug Class Caught | Mechanism |
 | --- | --- | --- |
 | `STRIDE_VIEW` | Contiguous assumptions, ignored `storage_offset`, non-unit last stride, broadcast stride-0 misreads | Self-differential comparison of canary-backed strided/sliced/transposed/broadcast views against `.contiguous().clone()` with pre-call stride/offset/`data_ptr` assertions |
-| `CANARY_WRITE` | Out-of-slice head/tail writes, inter-row padding gap overwrites, zero-length OOB writes (e.g. `vllm#69663`, `vllm#70758`) | Oversized parent storage filled with distinct quiet-NaN bit payloads (`0x7FC01337` / `0x7E37` / `0x7FC7`) verified bit-exact after synchronization |
-| `INPUT_IMMUTABILITY` | Silent in-place mutation of read-only inputs | Pre/post raw bit-exact snapshot of owned logical elements |
+| `CANARY_WRITE` | Out-of-slice head/tail writes, inter-row padding gap overwrites, zero-length OOB writes | Oversized parent storage filled with distinct quiet-NaN bit payloads (`0x7FC01337` / `0x7E37` / `0x7FC7`) verified bit-exact after synchronization |
+| `INPUT_IMMUTABILITY` | Silent in-place mutation of read-only inputs (supports `mutates=True` and conditional `may_mutate=True`) | Pre/post raw bit-exact snapshot of owned logical elements |
 | `ALIASING` | Corrupted output when inputs alias each other or `out=` aliases an input | Self-differential comparison against distinct non-aliased clones |
-| `PRECISION_STABILITY` | FP16/BF16 reduction/accumulation overflow & NaN divergence | Self-differential FP32-upcast check with exact NaN/+Inf/-Inf mask equality |
-| `CUDA_GRAPH` | Stale pointers after allocator churn + `torch.cuda.empty_cache()` + poison reallocation (e.g. `sglang#50149`), cached capture outputs, capture corruption | Real `torch.cuda.CUDAGraph` on CUDA (plus CPU graph-contract harness): warmup -> capture -> GC/`empty_cache()`/NaN poison -> 2-step static-input replay |
-| `SYNC_TRAP` | Hidden host-device syncs breaking CUDA Graphs & throughput | `torch.cuda.set_sync_debug_mode("error")` on CUDA + Python sync interceptor (`.item()`, `.tolist()`, `.numpy()`, `bool(t)`, `.cpu()`, `torch.cuda.synchronize()`) |
+| `PRECISION_STABILITY` | FP16/BF16 reduction/accumulation overflow and NaN divergence | Self-differential FP32-upcast check with exact NaN/+Inf/-Inf mask equality and dynamic-range scaling |
+| `CUDA_GRAPH` | Stale pointers after allocator churn + `torch.cuda.empty_cache()` + Small/Large-Pool poison reallocation, cached capture outputs, capture corruption | Real `torch.cuda.CUDAGraph` on CUDA (plus CPU graph-contract harness): warmup -> capture -> GC/`empty_cache()`/Small+Large-Pool `0xFF` poison -> 2-step static-input replay |
+| `SYNC_TRAP` | Hidden host-device syncs breaking CUDA Graphs and throughput | Warmed up past cold Triton autotuning, then `torch.cuda.set_sync_debug_mode("error")` on CUDA + Python sync interceptor (`.item()`, `.tolist()`, `.numpy()`, `bool(t)`, `.cpu()`, `torch.cuda.synchronize()`) |
 
 ## Quickstart (Pytest / CI Integration)
 
@@ -59,18 +59,68 @@ uv run kernelfuzz verify-repro repros/repro_my_op.py --repeat 2
 
 ```bash
 pip install --no-deps -e .
-python scripts/colab_l4_audit.py --out-dir audit_out
+python scripts/colab_l4_audit.py --out-dir audit_out --targets liger,fla,torch --trials 50
 ```
 
-This records the exact GPU/driver/PyTorch/Triton environment header, runs `pytest -m gpu` (Triton + real `torch.cuda.CUDAGraph` mutants), audits installed OSS operators (`torch.nn.functional`, `liger_kernel`, `fla`), saves any shrunk standalone reproducers, and writes `audit_out/audit_report.md`.
+Each OSS operator runs in an isolated child subprocess so sticky CUDA device faults cannot poison subsequent targets; active trials are persisted before kernel launch and retried once with `CUDA_LAUNCH_BLOCKING=1` on sticky CUDA faults.
 
-## Local Verification Status
+## Verified Hardware Results (Google Colab NVIDIA L4)
 
-- **CPU Verification (`uv run python scripts/doctor.py`)**: Passing (`ruff check`, `ruff format --check`, `mypy --strict`, CPU `pytest -m "not gpu"`).
-  - **CPU Torture Suite**: 15/15 realistic seeded kernel bugs killed (100% kill rate) across stride/offset/broadcast misreads, head/tail/inter-row/zero-length canary writes, input mutation, aliasing, FP16 overflow, graph stale pointers, cached capture outputs, and hidden host syncs.
-  - **Clean PyTorch Ops**: 10/10 real PyTorch ops (`F.silu`, `F.gelu`, `F.softmax`, `F.layer_norm`, `F.rms_norm`, `torch.matmul`, `F.linear`, `F.scaled_dot_product_attention`, `torch.add(out=...)`, `F.relu_`) pass all contracts with 0% false positives.
-  - **Standalone Reproducers**: Verified via Python AST (0 `kernelfuzz` imports), 20–40 line compactness, strict element reduction from shrinking, and deterministic reproduction in fresh Python subprocesses.
-- **Colab L4 GPU & External OSS Audit (`pytest -m gpu`, `liger_kernel`, `fla`)**: **Pending** execution on a CUDA/Colab L4 host (5 `@pytest.mark.gpu` Triton/CUDA-Graph tests and `scripts/colab_l4_audit.py` are implemented and lint/typechecked, awaiting L4 run).
+### Environment
+
+| Field | Value |
+| --- | --- |
+| GPU | `NVIDIA L4` (`sm_89`, 23034 MiB, driver `580.82.07`) |
+| OS | `Linux-6.6.159+-x86_64-with-glibc2.39` |
+| Python | `3.13.16` |
+| PyTorch / CUDA | `2.14.1+cu130` (CUDA `13.0`) |
+| Triton | `3.8.0` |
+| `liger-kernel` | `0.8.6` |
+| `flash-linear-attention` | `0.6.1` (`fla-core 0.6.1`) |
+
+### Mutant Kill & Clean-Op Verification
+
+| Suite | Environment | Result | Notes |
+| --- | --- | --- | --- |
+| CPU static checks + unit/regression tests (`scripts/doctor.py`) | Local CPU (Python 3.12) | **94/94 passed** | `ruff check`, `ruff format --check`, `mypy --strict`, CPU `pytest -m "not gpu"` |
+| CPU torture mutants (`tests/test_torture_suite.py`) | Local CPU | **15/15 killed (100%)** | Stride/offset/broadcast misreads, head/tail/inter-row/zero-length canary writes, input mutation, aliasing, FP16 overflow, graph stale pointers, cached outputs, hidden host syncs |
+| CPU clean PyTorch ops (`tests/test_clean_ops.py`) | Local CPU | **10/10 passed (0% FP)** | `F.silu`, `F.gelu`, `F.softmax`, `F.layer_norm`, `F.rms_norm`, `torch.matmul`, `F.linear`, `F.scaled_dot_product_attention`, `torch.add(out=...)`, `F.relu_` |
+| GPU Triton + CUDA-Graph mutants (`pytest -m gpu`) | Colab NVIDIA L4 | **6/6 passed** (`8.07s`) | 4/4 GPU mutants killed (Triton bad-stride, Triton unmasked tail canary write, real `torch.cuda.CUDAGraph` stale pointer after Small+Large-Pool poison, CUDA hidden host sync) + 2/2 clean Triton ops (strided/masked + cold `@triton.autotune`) with 0% false positives |
+
+### OSS Kernel Audit Results on NVIDIA L4 (`--trials 50`, 28 Operators)
+
+Summary: **22/28 clean passes**, **6/28 real confirmed failures** (0% false positives; all 6 auto-shrunk reproducers verified in fresh subprocesses and independently confirmed from `/tmp` with zero `kernelfuzz` imports).
+
+| Suite | Operator | Status | Trials | Classification / Details |
+| --- | --- | --- | ---: | --- |
+| `liger` | `LigerRMSNormFunction` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `liger` | `LigerLayerNormFunction` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `liger` | `LigerSiLUMulFunction` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `liger` | `LigerGELUMulFunction` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `liger` | `LigerRopeFunction` | **PASS** | 50 | Clean (`may_mutate=True`, including `B=0`) |
+| `liger` | `LigerDyTFunction` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `liger` | `LigerCrossEntropyFunction` | **FAIL** | 6 | **New unreported bug**: `hidden_host_sync` via `target_mask.sum().item()` (`cross_entropy.py:404`) invalidates `torch.cuda.CUDAGraph` capture; also crashes on empty batch `N=0` (`cross_entropy.py:405`). Drafts: [liger_cross_entropy_cudagraph_sync.md](docs/findings/liger_cross_entropy_cudagraph_sync.md), [liger_empty_batch_crashes.md](docs/findings/liger_empty_batch_crashes.md) |
+| `liger` | `LigerFusedLinearCrossEntropyFunction` | **FAIL** | 6 | **New unreported bug**: `hidden_host_sync` via `target_mask.sum().item()` (`fused_linear_cross_entropy.py:132`) invalidates `torch.cuda.CUDAGraph` capture; also raises `ZeroDivisionError` on empty batch `BT=0` (`fused_linear_cross_entropy.py:106`). Drafts: [liger_cross_entropy_cudagraph_sync.md](docs/findings/liger_cross_entropy_cudagraph_sync.md), [liger_empty_batch_crashes.md](docs/findings/liger_empty_batch_crashes.md) |
+| `liger` | `LigerGroupNormFunction` | **FAIL** | 17 | **New unreported bug**: crashes on empty batch `B=0` (`RuntimeError: cannot reshape tensor of 0 elements into shape [0, 4, -1]` at `group_norm.py:212`, where `nn.GroupNorm` succeeds). Draft: [liger_empty_batch_crashes.md](docs/findings/liger_empty_batch_crashes.md). Passes 50/50 non-empty forward trials; backward `float16` hardcoded `tl.bfloat16` (`group_norm.py:258`) separately confirmed as known upstream `Liger-Kernel#1676` |
+| `fla` | `fla.ops.utils.softmax_fwd` | **FAIL** | 1 | **Confirmed known bug (`fla#1768`)**: `RuntimeError` on transposed views and silent inter-row memory reads on strided-gap views (verified with finite `999.0` guards: `max_diff=0.2283`) |
+| `fla` | `fla.ops.utils.logsumexp_fwd` | **FAIL** | 1 | **Confirmed known bug (`fla#1768`)**: silent out-of-slice memory reads on broadcast and strided-gap views (verified with finite `999.0` guards: `1002.71` vs expected `3.27`) |
+| `fla` | `fla.ops.gla.chunk_gla` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.gla.fused_recurrent_gla` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.retention.chunk_retention` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.retention.fused_recurrent_retention` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.gated_delta_rule.chunk_gated_delta_rule` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.gated_delta_rule.fused_recurrent_gated_delta_rule` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.ops.simple_gla.chunk_simple_gla` | **PASS** | 50 | Clean across all contracts |
+| `fla` | `fla.modules.rms_norm` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `fla` | `fla.modules.layer_norm` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `fla` | `fla.modules.l2_norm` | **PASS** | 50 | Clean across all contracts (including `B=0`) |
+| `torch` | `torch.nn.functional.silu` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.nn.functional.gelu` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.nn.functional.softmax` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.nn.functional.layer_norm` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.nn.functional.rms_norm` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.matmul` | **PASS** | 50 | Clean across all contracts |
+| `torch` | `torch.nn.functional.scaled_dot_product_attention` | **FAIL** | 2 | **Confirmed known bug (PyTorch 2.14.1, fixed on upstream `main`)**: `CUDA_ERROR_MISALIGNED_ADDRESS` on odd `storage_offset`, isolated and verified via `CUDA_LAUNCH_BLOCKING=1` |
 
 ## Development
 
