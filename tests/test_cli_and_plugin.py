@@ -434,8 +434,9 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     fla_gdr = types.ModuleType("fla.ops.gated_delta_rule")
     fla_sgla = types.ModuleType("fla.ops.simple_gla")
     fla_mods = types.ModuleType("fla.modules")
-    fla_rms = types.ModuleType("fla.modules.rmsnorm")
-    fla_ln = types.ModuleType("fla.modules.layernorm")
+    fla_norm = types.ModuleType("fla.modules.norm")
+    fla_ln = types.ModuleType("fla.modules.norm.layernorm")
+    fla_l2 = types.ModuleType("fla.modules.norm.l2norm")
 
     fla_softmax.softmax_fwd = lambda x, dtype=None: x  # type: ignore[attr-defined]
     fla_lse.logsumexp_fwd = lambda x, scale=None, dtype=None: x  # type: ignore[attr-defined]
@@ -473,8 +474,9 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
     )
     fla_gdr.fused_recurrent_gated_delta_rule = _fake_fused_recurrent_gdr  # type: ignore[attr-defined]
     fla_sgla.chunk_simple_gla = lambda q, k, v, g=None: (q, None)  # type: ignore[attr-defined]
-    fla_rms.rms_norm = lambda x, weight, bias=None, eps=1e-6: x  # type: ignore[attr-defined]
+    fla_ln.rms_norm = lambda x, weight, bias, eps=1e-6: x  # type: ignore[attr-defined]
     fla_ln.layer_norm = lambda x, weight, bias, eps=1e-6: x  # type: ignore[attr-defined]
+    fla_l2.l2_norm = lambda x, eps=1e-6: x  # type: ignore[attr-defined]
 
     for mname, mod in (
         ("fla", fla_pkg),
@@ -487,14 +489,15 @@ def test_expanded_liger_and_fla_discovery_and_real_repro_imports(
         ("fla.ops.gated_delta_rule", fla_gdr),
         ("fla.ops.simple_gla", fla_sgla),
         ("fla.modules", fla_mods),
-        ("fla.modules.rmsnorm", fla_rms),
-        ("fla.modules.layernorm", fla_ln),
+        ("fla.modules.norm", fla_norm),
+        ("fla.modules.norm.layernorm", fla_ln),
+        ("fla.modules.norm.l2norm", fla_l2),
     ):
         monkeypatch.setitem(sys.modules, mname, mod)
 
     fla_targets, fla_skip = _discover_fla_targets("cuda")
     assert fla_skip is None
-    assert len(fla_targets) == 11
+    assert len(fla_targets) == 12
     gdr = next(
         t for t in fla_targets if t.name == "fla.ops.gated_delta_rule.chunk_gated_delta_rule"
     )

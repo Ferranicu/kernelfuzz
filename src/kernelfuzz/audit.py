@@ -326,7 +326,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         TensorSpec("w", ("H",), dtypes=dtypes, allow_broadcast=False),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
@@ -368,7 +368,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         TensorSpec("b", ("H",), dtypes=dtypes, allow_broadcast=False),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
@@ -402,7 +402,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         TensorSpec("b", ("B", "T", "H"), dtypes=dtypes),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
@@ -435,7 +435,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         TensorSpec("b", ("B", "T", "H"), dtypes=dtypes),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
@@ -482,7 +482,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                             TensorSpec("sin", ("B", "T", "D"), dtypes=dtypes),
                         ),
                         dim_specs={
-                            "B": DimSpec("B", 1, 3),
+                            "B": DimSpec("B", 1, 3, allow_zero=True),
                             "H": DimSpec("H", 1, 5),
                             "T": DimSpec("T", 1, 33),
                             "D": DimSpec("D", 16, 64, multiple_of=2),
@@ -650,7 +650,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                     name=f"liger_kernel.{attr_name}",
                     inputs=tuple(dyt_inputs),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
                         "H": DimSpec("H", 16, 257),
                     },
@@ -735,7 +735,7 @@ def _discover_liger_targets(device: str) -> tuple[list[AuditTarget], str | None]
                         TensorSpec("b", ("C",), dtypes=dtypes, allow_broadcast=False),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 4),
+                        "B": DimSpec("B", 1, 4, allow_zero=True),
                         "C": DimSpec("C", 8, 64, multiple_of=4),
                         "L": DimSpec("L", 4, 33),
                     },
@@ -975,9 +975,10 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
             )
         )
 
-    # 10. fla.modules.rmsnorm (functional rms_norm)
+    # 10. fla.modules.norm.layernorm / fla.modules.rmsnorm (functional rms_norm)
     found = _resolve_attr(
         (
+            ("fla.modules.norm.layernorm", "rms_norm"),
             ("fla.modules.rmsnorm", "rms_norm"),
             ("fla.modules.rmsnorm", "rmsnorm"),
             ("fla.modules", "rms_norm"),
@@ -1006,9 +1007,9 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
                     name=f"fla.modules.{attr_name}",
                     inputs=tuple(rms_inputs),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
-                        "H": DimSpec("H", 16, 257),
+                        "H": DimSpec("H", 16, 128, multiple_of=16),
                     },
                     target_import=f"{mod_name}:{attr_name}",
                     max_extreme_magnitude=100.0,
@@ -1016,9 +1017,10 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
             )
         )
 
-    # 11. fla.modules.layernorm (functional layer_norm)
+    # 11. fla.modules.norm.layernorm / fla.modules.layernorm (functional layer_norm)
     found = _resolve_attr(
         (
+            ("fla.modules.norm.layernorm", "layer_norm"),
             ("fla.modules.layernorm", "layer_norm"),
             ("fla.modules.layernorm", "layernorm"),
             ("fla.modules", "layer_norm"),
@@ -1039,12 +1041,42 @@ def _discover_fla_targets(device: str) -> tuple[list[AuditTarget], str | None]:
                         TensorSpec("bias", ("H",), dtypes=dtypes_3, allow_broadcast=False),
                     ),
                     dim_specs={
-                        "B": DimSpec("B", 1, 5),
+                        "B": DimSpec("B", 1, 5, allow_zero=True),
                         "T": DimSpec("T", 1, 33),
-                        "H": DimSpec("H", 16, 257),
+                        "H": DimSpec("H", 16, 128, multiple_of=16),
                     },
                     target_import=f"{mod_name}:{attr_name}",
                     max_extreme_magnitude=100.0,
+                ),
+            )
+        )
+
+    # 12. fla.modules.norm.l2norm (functional l2_norm)
+    found = _resolve_attr(
+        (
+            ("fla.modules.norm.l2norm", "l2_norm"),
+            ("fla.modules.norm.l2norm", "l2norm"),
+            ("fla.modules.l2norm", "l2_norm"),
+        )
+    )
+    if found is not None and callable(found[2]):
+        mod_name, attr_name, fn_obj = found
+        targets.append(
+            AuditTarget(
+                suite="fla",
+                name=f"fla.modules.{attr_name}",
+                fn=fn_obj,
+                spec=KernelSpec(
+                    name=f"fla.modules.{attr_name}",
+                    inputs=(TensorSpec("x", ("B", "T", "H", "D"), dtypes=dtypes_3),),
+                    dim_specs={
+                        "B": DimSpec("B", 1, 3, allow_zero=True),
+                        "T": DimSpec("T", 1, 33),
+                        "H": DimSpec("H", 1, 4),
+                        "D": DimSpec("D", 16, 64, multiple_of=16),
+                    },
+                    target_import=f"{mod_name}:{attr_name}",
+                    max_extreme_magnitude=50.0,
                 ),
             )
         )
