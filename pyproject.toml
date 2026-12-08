@@ -3,6 +3,8 @@ name = "kernelfuzz"
 version = "0.1.0"
 description = "Self-differential contract fuzzer, canary-buffer corruption detector, CUDA Graph stale-pointer fuzzer, and minimal-reproducer shrinker for PyTorch/Triton/CUDA kernels."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Ferranicu", email = "byfesis@gmail.com" }
 ]
