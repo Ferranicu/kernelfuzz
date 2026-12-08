@@ -29,8 +29,8 @@ from kernelfuzz import (
 # Define Triton JIT kernels at module scope (never closing over local `tl` or using
 # non-Triton parameter annotations) for maximal Colab Triton compatibility.
 try:
-    import triton  # type: ignore[import-not-found]
-    import triton.language as tl  # type: ignore[import-not-found]
+    import triton
+    import triton.language as tl
 
     _HAS_TRITON = True
 except ImportError:
