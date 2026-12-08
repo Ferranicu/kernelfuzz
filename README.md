@@ -18,6 +18,10 @@ Drop `kernelfuzz` into CI to catch silent stride/offset/broadcast misreads, out-
 
 ## Quickstart (Pytest / CI Integration)
 
+```bash
+uv sync  # or: pip install -e .
+```
+
 ```python
 import torch
 from kernelfuzz import DimSpec, FuzzConfig, KernelSpec, TensorSpec, assert_kernel_contracts
@@ -121,6 +125,25 @@ Summary: **22/28 clean passes**, **6/28 real confirmed failures** (0% false posi
 | `torch` | `torch.nn.functional.rms_norm` | **PASS** | 50 | Clean across all contracts |
 | `torch` | `torch.matmul` | **PASS** | 50 | Clean across all contracts |
 | `torch` | `torch.nn.functional.scaled_dot_product_attention` | **FAIL** | 2 | **Confirmed known bug (PyTorch 2.14.1, fixed on upstream `main`)**: `CUDA_ERROR_MISALIGNED_ADDRESS` on odd `storage_offset`, isolated and verified via `CUDA_LAUNCH_BLOCKING=1` |
+
+<details>
+<summary>Example auto-shrunk standalone reproducer (zero kernelfuzz imports)</summary>
+
+Standalone `LigerGroupNorm` empty-batch reproducer (from [docs/findings/liger_empty_batch_crashes.md](docs/findings/liger_empty_batch_crashes.md), shrunk by `kernelfuzz` to `B=0`):
+
+```python
+import torch
+import torch.nn as nn
+from liger_kernel.transformers.group_norm import LigerGroupNorm
+
+x_empty = torch.empty(0, 8, 4, device="cuda", dtype=torch.bfloat16)
+assert nn.GroupNorm(4, 8, device="cuda", dtype=torch.bfloat16)(x_empty).shape == (0, 8, 4)
+
+# Raises RuntimeError: cannot reshape tensor of 0 elements into shape [0, 4, -1]
+LigerGroupNorm(num_channels=8, num_groups=4).to(device="cuda", dtype=torch.bfloat16)(x_empty)
+```
+
+</details>
 
 ## Development
 
